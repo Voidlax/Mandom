@@ -1,30 +1,31 @@
 # Mandom
 
-Ringo Roadagain's Stand from *Steel Ball Run*, in GTA VI. Put on his watch, turn it, and the last **6 seconds** never happened. No more, no less.
+Time rewind mod for GTA 6 based on Ringo Roadagain from Steel Ball Run. You put on his watch, turn it, and you're back where you were 6 seconds ago.
 
 ![Mandom](https://raw.githubusercontent.com/Voidlax/Mandom/main/docs/stand.png)
 
-It is not a video. The world really runs backwards: you, the people, the traffic, explosions, bullets, sound. You can look around while it does, and you play on from there.
+Everything around you rewinds too, so people, cars, explosions, bullets, even the sound. You can move the camera while it happens and you keep playing from there.
 
-By Voidlax. Built on [Tenet-VI](https://github.com/Wilnox23/Tenet-VI) by Wilnox23, which does the hard part.
+Made by Voidlax on top of [Tenet-VI](https://github.com/Wilnox23/Tenet-VI) by Wilnox23. The rewind itself is mostly their work, go check it out.
 
-> Offline story mode only.
+Story mode only.
 
-## What you get
+## What's in it
 
-- **Ringo's Watch** in Jason's wardrobe, with the other watches, from the first start. Own model, and the hand really ticks back when you turn it. With the watch on you have the power. Take it off and nothing happens.
-- Everything stands still, the hand jumps back, the world follows. Then 6 seconds before you can do it again.
-- **Mandom** itself on your shoulder.
-- Ringo's voice in Japanese with English captions: 32 lines, picked by what is going on. He doesn't talk every time.
-- People remember. Rob a shop, turn it back, and the clerk still knows your face. Your stars stay too.
-- A bullet that hits the watch turns it as well.
+- Ringo's Watch, in Jason's wardrobe with the other watches. You have it from the start. Only works while you're wearing it
+- the hand on the watch actually ticks back
+- Mandom shows up on your shoulder
+- 6 seconds back, then you wait 6 seconds before the next one
+- Ringo's voice in Japanese with English captions. 32 lines, and he stays quiet sometimes so it doesn't get annoying
+- people remember what you undid. If you rob a shop and rewind, the clerk still knows your face and you keep your stars (can be turned off)
+- getting shot in the watch sets it off, like in the manga
 
 ## What you need
 
 - GTA VI `1.0.2.1` in Vodka. Made and tested with Vodka Continued 1.1.3
-- [VISE](https://github.com/0x000NULL/vicehook/releases) 1.1.0, with its plugin `vise-textures.asi` in `plugins`. Without that one the watch has the wrong picture on it
+- [VISE](https://github.com/0x000NULL/vicehook/releases) 1.1.0, with its plugin `vise-textures.asi` in `plugins`. Without it the watch has the wrong texture
 
-On any other version of the game it says so on the screen and stays off.
+If your game is another version the mod tells you and doesn't turn on.
 
 ## Install
 
@@ -33,9 +34,9 @@ On any other version of the game it says so on the screen and stays off.
 3. Start the game and load your story.
 4. Go to Jason's wardrobe, open the watches and put on **Ringo's Watch**.
 
-It worked when `vise.log` has a line `Mandom: loaded` and another `Mandom: Ringo's Watch is in the wardrobe`.
+If it's not there, look in `vise.log` for `Mandom: loaded` and `Mandom: Ringo's Watch is in the wardrobe`.
 
-The first start takes a few seconds longer in the background, so give it a moment before the first turn.
+Give it a few seconds after the first start before you use it, it's still loading stuff.
 
 ## Buttons
 
@@ -43,15 +44,15 @@ The first start takes a few seconds longer in the background, so give it a momen
 |---|---|---|---|
 | Turn the watch | **L1 + R1** together, 0.4 s | **LB + RB** together, 0.4 s | **Page Down** |
 
-A DualSense works over Bluetooth too. With less than a second to go back to you only hear a dull click.
+DualSense works over Bluetooth too. If you only hear a dull click, there's less than a second to go back to.
 
-Any other button or key can be set, see below. One button alone still does what it always does in the game when you only tap it.
+You can change all of them in the settings.
 
 ## Settings
 
-`Mandom.ini` appears in `plugins` after the first start. Change it, save it, and the game takes it over within two seconds. Delete it to get the normal one back.
+They're in `plugins\Mandom.ini`, which shows up after the first start. You can edit it while the game is running. Delete it to reset everything.
 
-| | | Normally |
+| | | Default |
 |---|---|---|
 | `pad` | one button or two pressed together: `L1 R1 L2 R2 L3 R3 Cross Circle Square Triangle Up Down Left Right`, or `LB RB LT RT LS RS A B X Y`, or `none` | `L1 + R1` |
 | `press` | seconds they are held for | `0.4` |
@@ -73,7 +74,7 @@ Any other button or key can be set, see below. One button alone still does what 
 | `watch`, `stand`, `gesture` | the big dial, Mandom, the hand going to the watch | `on` |
 | `background_strength` | 0 is the normal world, 100 is all drawn | `100` |
 
-## What goes back
+## What gets rewound
 
 - You, people, animals and vehicles: where they were, how fast, what they were doing, clothes, wheels, dents, wounds and deaths
 - Traffic the game had already taken away, with its drivers
@@ -84,23 +85,23 @@ Any other button or key can be set, see below. One button alone still does what 
 
 ## What doesn't
 
-- **Stars** stay on purpose. `memory = off` gives them back
+- Stars, on purpose. Set `memory = off` if you want them to go away
 - Your criminal profile, and how characters feel about you
-- Trains: never tried
-- An open parachute is there but can't be seen while time runs back
+- Trains, I haven't tried them
+- An open parachute goes invisible during the rewind
 - Now and then a car the game had taken away doesn't come back
-- It does nothing in cutscenes and while you change character
-- Only Jason has the watch for now
+- Cutscenes and character switches, it doesn't work during those
+- Lucia doesn't have the watch yet
 
 ## Known problems
 
-- The frame rate drops while time runs back, most of all after driving fast.
-- VI-Emotes is fine. Other mods that change animations, like Kerosene, use the same place in the game: time still goes back but people slide. `vise.log` then says `Bones OFF`.
-- Not tried yet: opening a save made with the watch on after the mod is gone. Take it off and save first.
-- Page Down also moves in some menus. Change `key` if that is in your way.
-- Tenet-VI crashed a few times in testing without a known cause. One cause was found and fixed here, there may be more.
+- Fps drops during the rewind, more if you were driving fast.
+- With other animation mods like Kerosene people slide around instead of moving properly (`vise.log` says `Bones OFF`). VI-Emotes is fine.
+- I haven't tried loading a save with the watch still on after removing the mod, so take it off and save first.
+- Page Down also does things in some menus, change `key` if it bothers you.
+- It can still crash sometimes. I fixed one crash that came from Tenet-VI, there might be more.
 
-If it crashes, send me `vise.log`, copied **before** you start the game again. Take your Windows user name out of it first.
+If it crashes open an issue with your `vise.log`. Copy it before you start the game again because it gets overwritten, and take your Windows username out of it.
 
 ## Remove
 
@@ -110,7 +111,7 @@ Close the game and delete `plugins\Mandom.asi`, `plugins\Mandom.ini`, `plugins\M
 
 Visual Studio 2022 (MSVC x64) and CMake 3.21 or newer. In Git Bash, `./b.sh` builds and runs the tests, `./pack.sh` makes the zip.
 
-`src/plugin.cpp` is the main loop, `src/mandom.cpp` the timing of a turn, `src/watch.cpp` the wardrobe, `src/lines.cpp` what he says and when, `src/effect.cpp` the picture and the settings. The rest is mostly Tenet-VI. The scripts in `assets/make` made the model, the picture and the sounds; what they were made from is not in here.
+`src/plugin.cpp` is the main loop, `src/mandom.cpp` the timing of a turn, `src/watch.cpp` the wardrobe, `src/lines.cpp` what he says and when, `src/effect.cpp` the picture and the settings. The rest is mostly Tenet-VI. `assets/make` has the scripts for the model, texture and sounds, but not the files they need.
 
 ## Credits
 
