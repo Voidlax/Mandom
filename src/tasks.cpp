@@ -15,6 +15,10 @@ constexpr size_t kVehIntelComp = 0x4FE39F0, kSetVehTask = 0x12129F0, kClearVehT0
 constexpr size_t kPureCall = 0x5F40510;
 constexpr size_t kRoots = 0xA80, kRunning = 0x350, kRunningCount = 0x3B8;
 constexpr int kSlots = 6;
+// The second tree is for the hands: its slot 1 has the thing they hold (354). The first call of a tree's own that is not about
+// clearing puts a task in a slot, 0x1121D40 uses it with nothing to empty one.
+constexpr size_t kHandTree = 0x658, kHandTreeAt = 0xBF0, kTreeSlots = 0x20, kSetTask = 0x40;
+constexpr int kHandSlot = 1, kHoldsItem = 354;
 constexpr uint32_t kScriptTask = 0xFC;  // what TASK_WANDER_STANDARD announces itself as
 // The game stops dead when its pool of 2500 tasks runs out, so copies stay well clear of that.
 constexpr int kMostHeld = 700;  // room for both peds and active vehicles on busy streets
@@ -125,6 +129,41 @@ bool readGuarded(uint8_t* g, const Entity* e, Doing* out) {
     }
 }
 
+uint8_t* handTree(uint8_t* g, const Entity* e) {
+    auto* ped = reinterpret_cast<uint8_t* (*)(const Entity*)>(g + kEntityOf)(e);
+    if (!ped || ped[0x30] != 3) return nullptr;
+    auto* comp = reinterpret_cast<uint8_t* (*)(uint32_t)>(g + kTaskComp)(*reinterpret_cast<uint32_t*>(ped + 0x9C));
+    auto* tree = comp ? *reinterpret_cast<uint8_t**>(comp + kHandTree) : nullptr;
+    return tree && tree == comp + kHandTreeAt ? tree : nullptr;
+}
+
+bool readHandGuarded(uint8_t* g, const Entity* e, Doing* out) {
+    __try {
+        auto* tree = handTree(g, e);
+        auto* t = tree ? *reinterpret_cast<uint8_t**>(tree + kTreeSlots + kHandSlot * 8) : nullptr;
+        if (!t || (*reinterpret_cast<uint32_t*>(t + 0xD0) & 0x7FF) != kHoldsItem) return false;
+        out->root = reinterpret_cast<uintptr_t>(t);
+        out->serial = *reinterpret_cast<uint32_t*>(t + 8);
+        out->type = kHoldsItem;
+        out->slot = kHandSlot;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool giveHandGuarded(uint8_t* g, const Entity* e, void* task) {
+    __try {
+        auto* tree = handTree(g, e);
+        if (!tree) return false;
+        const auto set = *reinterpret_cast<void (**)(uint8_t*, void*, int)>(*reinterpret_cast<uint8_t**>(tree) + kSetTask);
+        set(tree, task, kHandSlot);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 struct Pool { uint8_t* items; uint32_t stride, capacity, used; };
 
 void* copyGuarded(uint8_t* g, uint8_t* task) {
@@ -208,17 +247,36 @@ bool setVehTaskGuarded(uint8_t* g, const Entity* e, void* task) {
 
 bool same(const Doing& a, const Doing& b) { return a.slot == b.slot && a.root == b.root && a.serial == b.serial && a.type == b.type; }
 
+static std::shared_ptr<void> keep(const Doing& d) {
+    void* task = g_held < kMostHeld ? copyGuarded(game(), reinterpret_cast<uint8_t*>(d.root)) : nullptr;
+    if (!task) return nullptr;
+    g_held++;
+    return std::shared_ptr<void>(task, [](void* t) { if (!g_abandoned) destroy(t), g_held--; });
+}
+
 Doing read(const Entity& e, const Doing* before, bool wantCopy) {
     Doing d;
     if (!game() || !readGuarded(game(), &e, &d)) return {};
     if (before && same(*before, d)) d.copy = before->copy;
-    if (!d.copy && wantCopy && g_held < kMostHeld) {
-        if (void* task = copyGuarded(game(), reinterpret_cast<uint8_t*>(d.root))) {
-            g_held++;
-            d.copy = std::shared_ptr<void>(task, [](void* t) { if (!g_abandoned) destroy(t), g_held--; });
-        }
-    }
+    if (!d.copy && wantCopy) d.copy = keep(d);
     return d;
+}
+
+Doing readHand(const Entity& e, const Doing* before) {
+    Doing d;
+    if (!game() || !readHandGuarded(game(), &e, &d)) return {};
+    if (before && same(*before, d)) d.copy = before->copy;
+    if (!d.copy) d.copy = keep(d);
+    return d;
+}
+
+bool giveHand(const Entity& e, const Doing& then) {
+    if (!game() || !then.copy) return false;
+    void* task = copyGuarded(game(), static_cast<uint8_t*>(then.copy.get()));
+    if (!task) return false;
+    if (giveHandGuarded(game(), &e, task)) return true;
+    destroy(task);
+    return false;
 }
 
 bool give(const Entity& e, const Doing& then) {

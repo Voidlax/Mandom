@@ -94,6 +94,9 @@ struct State {
     tasks::Doing doing;                                  // peds
     tasks::VehicleDoing vehDoing;                        // vehicles: T0 primary driving mission + T3 temp action / crash brake / swerve
     Mount mount;                                         // objects, first state only: until then it hung on this
+    Mount held;                                          // objects: in the hand of this ped
+    bool item = false;                                   // objects: one the player took in his hand (food, a bottle)
+    tasks::Doing holding;                                // the player: what his hand does with it
 };
 
 inline bool allFinite(const float* v, int n) {
@@ -204,6 +207,13 @@ inline Shot shotAt(const std::deque<Shot>& shots, double t) {
 inline Vector3 turned(const Quat& q, const Vector3& v) {
     const Quat r = q * Quat{v.x, v.y, v.z, 0} * Quat{-q.x, -q.y, -q.z, q.w};
     return {r.x, r.y, r.z};
+}
+// How far P is from the line between A and B.
+inline float besides(const Vector3& p, const Vector3& a, const Vector3& b) {
+    const Vector3 d{b.x - a.x, b.y - a.y, b.z - a.z}, v{p.x - a.x, p.y - a.y, p.z - a.z};
+    const float all = d.x * d.x + d.y * d.y + d.z * d.z;
+    const float k = all > 0 ? std::clamp((v.x * d.x + v.y * d.y + v.z * d.z) / all, 0.0f, 1.0f) : 0.0f;
+    return std::hypot(v.x - d.x * k, v.y - d.y * k, v.z - d.z * k);
 }
 // Where MIDDLE is on the screen of a camera at POS turned by ROT (right, ahead, up), and the camera that has it there when turned otherwise.
 inline Vector3 framing(const Vector3& pos, const Vector3& rot, const Vector3& middle) {
@@ -389,7 +399,7 @@ inline bool wholerBefore(const std::deque<State>& track, const State& then) {
 inline bool atRest(const std::deque<State>& track) {
     if (track.size() < 2) return false;
     const State &a = track[track.size() - 2], &b = track.back();
-    if (a.brokenParts != b.brokenParts || a.groups != b.groups || distance(a.pos, b.pos) > 0.005f || distance(a.rot, b.rot) > 0.005f || !a.pose != !b.pose) return false;
+    if (a.held.on != b.held.on || a.brokenParts != b.brokenParts || a.groups != b.groups || distance(a.pos, b.pos) > 0.005f || distance(a.rot, b.rot) > 0.005f || !a.pose != !b.pose) return false;
     if (!a.pose) return true;
     return a.pose->bones.size() == b.pose->bones.size() && std::equal(a.pose->bones.begin(), a.pose->bones.end(), b.pose->bones.begin(), [](const Bone& x, const Bone& y) {
         for (int k = 0; k < 4; k++) if (std::abs(x.q[k] - y.q[k]) > 60) return false;

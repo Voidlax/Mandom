@@ -32,6 +32,8 @@ std::vector<Owned> wardrobe(Ped ped);
 std::shared_ptr<const Look> read(Ped player, double t);   // the same pointer for as long as nothing changes
 void forget();                                            // the next goTo starts afresh
 bool goTo(Ped player, const Look& then, double t);        // a step towards it; true once there, or given up
+// THEN, but with what is in SLOT (pieces of CATEGORY) as it is now: a rewind does not touch it.
+std::shared_ptr<const Look> keeping(Ped player, const std::shared_ptr<const Look>& then, uint32_t category, uint32_t slot);
 bool wear(Ped player, const Owned& piece);                // the test bench: as the game does at a wardrobe
 
 }  // namespace clothes

@@ -185,7 +185,7 @@ int around(int kind, const Vector3& here, float radius, Near* out, int cap) {
     Pool pool{};
     if (!readPool(game, kind, &pool)) return -1;
     const float radiusSq = radius * radius;
-    const int allowance = kind == VH_WORLD_VEHICLES ? makeAllowance(game) : 0;
+    const int allowance = kind == VH_WORLD_PEDS ? 0 : makeAllowance(game);
     struct Pending { uint8_t* item; float distSq; };
     std::vector<Pending> pending;
     if (allowance > 0) pending.reserve(64);
@@ -219,6 +219,13 @@ int around(int kind, const Vector3& here, float radius, Near* out, int cap) {
     return found;
 }
 
+constexpr uint8_t kSetDown = 2;
+// From an object to its door: 0x52CAC70 makes the handle, 0x5335670 the number of the door, 0x686700 finds that one.
+constexpr size_t kDoorHandle = 0x52CAC70, kDoorOf = 0x5335670, kDoorFind = 0x686700;
+
+struct DoorSlot { uint32_t slot = 0; uint64_t door = 0; };
+static std::vector<DoorSlot> g_doorSlots;
+
 struct Place {
     uint32_t slot = 0;  // the slot's flags, which change when it is used again
     bool around = false;
@@ -229,7 +236,9 @@ struct Place {
     double born = -1;
     uint8_t* on = nullptr;
     Mount mount{};
+    bool hung = false;
 };
+static std::vector<Place> g_places;  // every object at the last look
 
 // Counts both the CObject broken flag (+0xB0 bit 1) and any detached/broken groups in fragCacheEntry (+0x180 == 0xFFFF).
 // Catching per-group breaks detects partial sign/fence damage even when the root stump never moves or +0xB0 bit 1 wasn't toggled.
@@ -367,6 +376,7 @@ static bool attached(uint8_t* game, uint8_t* item, uint8_t** on, Mount* mount) {
         auto* c = reinterpret_cast<uint8_t* (*)(uint32_t)>(game + kAttachOf)(*reinterpret_cast<uint32_t*>(item + 0x9C));
         if (!c || !c[0x14C]) return false;
         auto* holder = *reinterpret_cast<uint8_t**>(c + 0x10);
+        if (c[0x14C] == kSetDown && !holder) return false;  // a bottle he put down: still attached, but to nothing
         if (!holder || (holder[0x30] != 2 && holder[0x30] != 3 && holder[0x30] != 4)) return true;
         *on = holder;
         if (holder[0x30] == 3) {
@@ -391,7 +401,7 @@ static bool attached(uint8_t* game, uint8_t* item, uint8_t** on, Mount* mount) {
 
 int movedObjects(const Vector3& here, float radius, double clock, Moved* out, int cap) {
     static double looked = -1;
-    static std::vector<Place> last;
+    std::vector<Place>& last = g_places;
     size_t size = 0;
     Pool pool{};
     if (getGameVersion() != 1794606036) return 0;
@@ -432,7 +442,11 @@ int movedObjects(const Vector3& here, float radius, double clock, Moved* out, in
         last[i] = cur;
         if (!around) continue;
         const bool hangs = attached(game, item, &last[i].on, &last[i].mount);
-        if (hangs || found >= cap) continue;
+        if (found >= cap) continue;
+        // It lay there and now a ped has it.
+        const bool taken = hangs && followed && before.around && before.slot == flags && !before.hung && last[i].on && last[i].on[0x30] == 3;
+        last[i].hung = hangs;
+        if (hangs && !taken) continue;
 
         const bool freshSlot = !before.around || before.slot != flags;
         if (freshSlot) {
@@ -476,7 +490,8 @@ int movedObjects(const Vector3& here, float radius, double clock, Moved* out, in
         const bool rotMoved = basisTurned(before.mat, mat);
         const bool brokeMore = broken > before.broken || lostGroups(before.groups, last[i].groups);
         const bool unmounted = before.on != nullptr;
-        if (!unmounted && !brokeMore && !posMoved && !rotMoved) continue;
+        if (!taken && !unmounted && !brokeMore && !posMoved && !rotMoved) continue;
+        if (!brokeMore && i < g_doorSlots.size() && g_doorSlots[i].slot == flags && g_doorSlots[i].door) continue;  // doorsNear has it
         bool isNew = false;
         if (!one(game, item, VH_WORLD_OBJECTS, here, radius, made < allowance, &out[found].e, &isNew)) {
             last[i] = before;  // no handle to spare this time: still moved next time
@@ -557,6 +572,62 @@ int movedObjects(const Vector3& here, float radius, double clock, Moved* out, in
     return found;
 }
 
+static uint64_t doorOf(uint8_t* game, uint8_t* item) {
+    __try {
+        alignas(16) uint64_t h[2] = {}, door[2] = {};
+        reinterpret_cast<void (*)(void*, uint64_t*)>(game + kDoorHandle)(item, h);
+        if (!h[0]) return 0;
+        reinterpret_cast<void (*)(uint64_t*, uint64_t*)>(game + kDoorOf)(h, door);
+        return door[0] && reinterpret_cast<uint8_t* (*)(uint64_t)>(game + kDoorFind)(door[0]) ? door[0] : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+static uint8_t* doorGame() {
+    size_t size = 0;
+    auto* g = getGameVersion() == 1794606036 ? static_cast<uint8_t*>(getGameImage(&size)) : nullptr;
+    return g && !memcmp(g + kDoorHandle, "\x56\x57\x48\x83\xec\x28\xc5\xf8\x57\xc0\xc5\xf8\x11\x02\x8b\x81\x9c\x00", 18) && !memcmp(g + kDoorOf, "\x48\x83\xec\x38\xc5\xf8\x28\x01\x48\x89\xd0", 11) && !memcmp(g + kDoorFind, "\x41\x57\x41\x56\x41\x54\x56\x57\x53\x48\x83\xec\x28", 13) ? g : nullptr;
+}
+
+int doorsNear(const Vector3& here, float radius, uint64_t* out, int cap) {
+    static uint8_t* game = doorGame();
+    static unsigned turn = 0;
+    Pool pool{};
+    if (!game || !readPool(game, VH_WORLD_OBJECTS, &pool) || g_places.size() != pool.capacity) return 0;
+    g_doorSlots.resize(pool.capacity);
+    turn++;
+    int found = 0;
+    for (uint32_t i = 0; i < pool.capacity && found < cap; i++) {
+        const Place& p = g_places[i];
+        if (!p.around) continue;
+        const float x = p.x - here.x, y = p.y - here.y, z = p.z - here.z;
+        if (x * x + y * y + z * z > radius * radius) continue;
+        DoorSlot& d = g_doorSlots[i];
+        // The game may make it a door only after it made the object: ask again now and then.
+        if (d.slot != p.slot || (!d.door && (turn + i) % 40 == 0)) {
+            uint32_t flags = 0;
+            if (!flagsOf(pool, i, &flags) || flags != p.slot) continue;
+            d = {p.slot, doorOf(game, pool.items + static_cast<size_t>(i) * pool.stride)};
+        }
+        if (d.door) out[found++] = d.door;
+    }
+    return found;
+}
+
+static bool doorFound(uint8_t* game, uint64_t door) {
+    __try {
+        return reinterpret_cast<uint8_t* (*)(uint64_t)>(game + kDoorFind)(door) != nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool isDoorThere(uint64_t door) {
+    static uint8_t* game = doorGame();
+    return game && doorFound(game, door);
+}
+
 static uint8_t* fragGame() {
     size_t size = 0;
     auto* g = getGameVersion() == 1794606036 ? static_cast<uint8_t*>(getGameImage(&size)) : nullptr;
@@ -580,6 +651,44 @@ static int16_t objectGroupsIn(uint8_t* game, const Entity* e) {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return -1;
     }
+}
+
+static Hold holdIn(uint8_t* game, const Entity* e, uint8_t** on, Mount* mount) {
+    __try {
+        auto* item = reinterpret_cast<uint8_t* (*)(const Entity*)>(game + kEntityOf)(e);
+        if (!item || item[0x30] != 4) return Hold::No;
+        auto* c = reinterpret_cast<uint8_t* (*)(uint32_t)>(game + kAttachOf)(*reinterpret_cast<uint32_t*>(item + 0x9C));
+        if (!c || !c[0x14C]) return Hold::No;
+        if (c[0x14C] == kSetDown && !*reinterpret_cast<uint8_t**>(c + 0x10)) return Hold::SetDown;
+        return attached(game, item, on, mount) && *on && (*on)[0x30] == 3 ? Hold::Ped : Hold::Other;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return Hold::Other;
+    }
+}
+
+Hold holdOf(const Entity& e, Mount* by) {
+    static uint8_t* game = fragGame();
+    if (!game) return Hold::No;
+    uint8_t* on = nullptr;
+    const Hold hold = holdIn(game, &e, &on, by);
+    return hold == Hold::Ped && !handleOf(game, on, kFind, &by->on) ? Hold::Other : hold;
+}
+
+static uint8_t* entityOf(uint8_t* game, const Entity* e) {
+    __try {
+        return reinterpret_cast<uint8_t* (*)(const Entity*)>(game + kEntityOf)(e);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+double bornAt(const Entity& e) {
+    static uint8_t* game = fragGame();
+    Pool pool{};
+    uint8_t* item = game ? entityOf(game, &e) : nullptr;
+    if (!item || !readPool(game, VH_WORLD_OBJECTS, &pool) || item < pool.items) return -1;
+    const size_t i = static_cast<size_t>(item - pool.items) / pool.stride;
+    return i < g_places.size() ? g_places[i].born : -1;
 }
 
 int16_t objectGroups(const Entity& e) {
@@ -910,11 +1019,11 @@ bool install(HMODULE module) {
                     "\x41\x56\x56\x57\x53\x48\x83\xec\x38\xc5\xf8\x29", 12);
     }
     if (hookInstall(module, game + kStandInFade, reinterpret_cast<void*>(&onStandInFade), reinterpret_cast<void**>(&g_standInFade), "\x41\x56\x56\x57\x53\x48\x83\xec\x68\xc5\x78\x29", 12) <= 0)
-        logLine("Rewind: cars made again will be see-through, the game's fade could not be reached");
+        logLine("Mandom: cars made again will be see-through, the game's fade could not be reached");
     if (hookInstall(module, game + kSpeakers, reinterpret_cast<void*>(&onSpeakers), reinterpret_cast<void**>(&g_speakers), "\x56\x57\x53\x48\x81\xec\x20\x01\x00\x00\x48\x8d", 12) <= 0)
-        logLine("Rewind: the sound guard is OFF");
+        logLine("Mandom: the sound guard is OFF");
     if (!g_faults && !memcmp(game + kInZoneFault, "\xc5\xfa\x10\x5c\x94\x10\xc5\xe2\x5e\x1c\x94\xc5", 12)) g_faults = AddVectoredExceptionHandler(1, &onFault);
-    if (!g_faults) logLine("Rewind: the cloth guard is OFF");
+    if (!g_faults) logLine("Mandom: the cloth guard is OFF");
     return hookInstall(module, game + kBulletDtor, reinterpret_cast<void*>(&onBulletDtor),
                        reinterpret_cast<void**>(&g_bulletDtor),
                        "\x41\x56\x56\x57\x53\x48\x83\xec\x28\x48\x89\xce", 12) > 0;
@@ -1070,7 +1179,7 @@ static uint8_t* lightsGame() {
     if (g && !memcmp(g + kLightsOf, "\x89\xc8\x25\x00\x00\x3e\x00\x3d\x00\x00\x04\x00", 12) && !memcmp(g + kLightGroup, "\x56\x44\x8b\x0d", 4) &&
         !memcmp(g + kSetLights, "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53\x48\x81\xec\x18", 16) &&
         !memcmp(g + kEntityOf, "\x41\x57\x41\x56\x41\x54\x56\x57\x53\x48\x83\xec\x38", 13)) return g;
-    logLine("Rewind: the headlights are OFF");
+    logLine("Mandom: the headlights are OFF");
     return nullptr;
 }
 

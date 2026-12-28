@@ -1,109 +1,128 @@
-# Tenet-VI: rewind time in GTA VI
+# Mandom
 
-**English** | [Français](./README.fr.md)
+Ringo Roadagain's Stand from *Steel Ball Run*, in GTA VI. Put on his watch, turn it, and the last **6 seconds** never happened. No more, no less.
 
-Hold a button and the whole world runs backwards, live, for up to **15 seconds**: you, the people, the traffic, explosions, sound, police. It is not a video: you can look around while it happens, and play on from wherever you let go. The mod is one file, `Rewind.asi`.
+![Mandom](https://raw.githubusercontent.com/Voidlax/Mandom/main/docs/stand.png)
 
-Current version: **v0.8.7** (still in testing). Every version is in the [changelog](./CHANGELOG.md).
+It is not a video. The world really runs backwards: you, the people, the traffic, explosions, bullets, sound. You can look around while it does, and you play on from there.
+
+By Voidlax. Built on [Tenet-VI](https://github.com/Wilnox23/Tenet-VI) by Wilnox23, which does the hard part.
 
 > Offline story mode only.
 
+## What you get
+
+- **Ringo's Watch** in Jason's wardrobe, with the other watches, from the first start. Own model, and the hand really ticks back when you turn it. With the watch on you have the power. Take it off and nothing happens.
+- Everything stands still, the hand jumps back, the world follows. Then 6 seconds before you can do it again.
+- **Mandom** itself on your shoulder.
+- Ringo's voice in Japanese with English captions: 32 lines, picked by what is going on. He doesn't talk every time.
+- People remember. Rob a shop, turn it back, and the clerk still knows your face. Your stars stay too.
+- A bullet that hits the watch turns it as well.
+
 ## What you need
 
-- Grand Theft Auto VI, Xbox Series build `1.0.2.1`, running in VODKA (tested with 0.9.2)
-- [ViceHook](https://github.com/0x000NULL/vicehook/releases) `0.31.0` or newer
+- GTA VI `1.0.2.1` in Vodka. Made and tested with Vodka Continued 1.1.3
+- [VISE](https://github.com/0x000NULL/vicehook/releases) 1.1.0, with its plugin `vise-textures.asi` in `plugins`. Without that one the watch has the wrong picture on it
+
+On any other version of the game it says so on the screen and stays off.
 
 ## Install
 
-1. Back up your saves.
-2. Start the game once with VODKA, then close it.
-3. Unzip ViceHook and run its `install.bat`.
-4. Download `Rewind-v0.8.7.zip` from the [Releases page](https://github.com/Wilnox23/Tenet-VI/releases) and unzip it.
-5. Copy only `Rewind.asi` into VODKA's `mods` folder, next to `ViceHook.dll`.
-6. Start the game.
+1. Close the game and back up your saves.
+2. Open the zip and copy the folders `plugins` and `mods` into your Vodka folder, the one with `plugins` and `mods` already in it.
+3. Start the game and load your story.
+4. Go to Jason's wardrobe, open the watches and put on **Ringo's Watch**.
 
-To uninstall, delete `Rewind.asi` from `mods`.
+It worked when `vise.log` has a line `Mandom: loaded` and another `Mandom: Ringo's Watch is in the wardrobe`.
 
-## Controls
+The first start takes a few seconds longer in the background, so give it a moment before the first turn.
 
-| Action | Xbox controller | Keyboard |
+## Buttons
+
+| | DualSense | Xbox | Keyboard |
+|---|---|---|---|
+| Turn the watch | **L1 + R1** together, 0.4 s | **LB + RB** together, 0.4 s | **Page Down** |
+
+A DualSense works over Bluetooth too. With less than a second to go back to you only hear a dull click.
+
+Any other button or key can be set, see below. One button alone still does what it always does in the game when you only tap it.
+
+## Settings
+
+`Mandom.ini` appears in `plugins` after the first start. Change it, save it, and the game takes it over within two seconds. Delete it to get the normal one back.
+
+| | | Normally |
 |---|---|---|
-| Rewind (hold) | **LB + RB**, pressed together | **Page Down** |
-
-Let go to play on from there.
+| `pad` | one button or two pressed together: `L1 R1 L2 R2 L3 R3 Cross Circle Square Triangle Up Down Left Right`, or `LB RB LT RT LS RS A B X Y`, or `none` | `L1 + R1` |
+| `press` | seconds they are held for | `0.4` |
+| `key` | a letter, a number, `F1` to `F24`, `PageUp`, `Home`, `End`, `Insert`, `Delete`, `Numpad0` to `Numpad9`, or `none` | `PageDown` |
+| `mode` | `tap`: one press goes all the way back. `hold`: only as long as you hold it | `tap` |
+| `seconds` | how far back, 1 to 15 | `6` |
+| `wait` | seconds before it can be turned again, `0` for none | `6` |
+| `freeze` | seconds everything stands still first | `0.6` |
+| `speed` | seconds of the past for each second, 0.5 to 3 | `1.5` |
+| `needs_watch` | `off`: works without the watch on | `on` |
+| `memory` | `off`: everybody forgets, and the stars go back too | `on` |
+| `shot` | a bullet that hits the watch turns it. Not with `mode = hold` | `on` |
+| `sound` | 0 to 100 | `70` |
+| `voice` | what Ringo says | `on` |
+| `captions` | `english`, `japanese` or `off` | `english` |
+| `words` | what is written on the screen, and the longer first stop for it | `on` |
+| `rumble` | | `on` |
+| `effect` | `sandevistan`: the drawn world. `basic`: only a blue tint, for a slow computer. `none` | `sandevistan` |
+| `watch`, `stand`, `gesture` | the big dial, Mandom, the hand going to the watch | `on` |
+| `background_strength` | 0 is the normal world, 100 is all drawn | `100` |
 
 ## What goes back
 
-| | State |
-|---|---|
-| You, people and vehicles: places, speeds, animations, clothes, wheels | Works |
-| Deaths, falls, wounds, damaged vehicles | Works |
-| Traffic the game had already removed: made again, with its drivers | Works, some cars get lost |
-| Explosions, fire, smoke, burns, marks on the ground | Works |
-| Grenades, sticky bombs, rockets, bullets and ammo | Works |
-| Broken or moved objects (signs, posts, fences) | Works |
-| Police: stars and what they know about you | Works |
-| Sound, played backwards | Works |
-| Trains, motorcycles and bicycles, parachutes | Written, not checked enough |
-| Criminal profile and relationship | Does not work yet |
-| Rewinding after you die | Not done |
+- You, people, animals and vehicles: where they were, how fast, what they were doing, clothes, wheels, dents, wounds and deaths
+- Traffic the game had already taken away, with its drivers
+- Explosions, fire, smoke, burns, grenades, rockets, bullets and your ammo
+- Signs, fences and other things you ran over
+- Doors of buildings, and things you picked up, put down, dropped or ate
+- The sound, played backwards
+
+## What doesn't
+
+- **Stars** stay on purpose. `memory = off` gives them back
+- Your criminal profile, and how characters feel about you
+- Trains: never tried
+- An open parachute is there but can't be seen while time runs back
+- Now and then a car the game had taken away doesn't come back
+- It does nothing in cutscenes and while you change character
+- Only Jason has the watch for now
 
 ## Known problems
 
-- **Other mods that change animations** (Kerosene, for one) use the same place in the game. The rewind then runs without animations: people slide. Remove the other mod to get them back. `ViceHook.log` says `Bones OFF` when this happens.
-- The frame rate drops during a rewind, mostly after driving fast.
-- The game has crashed a few times during testing, without a proven cause.
+- The frame rate drops while time runs back, most of all after driving fast.
+- VI-Emotes is fine. Other mods that change animations, like Kerosene, use the same place in the game: time still goes back but people slide. `vise.log` then says `Bones OFF`.
+- Not tried yet: opening a save made with the watch on after the mod is gone. Take it off and save first.
+- Page Down also moves in some menus. Change `key` if that is in your way.
+- Tenet-VI crashed a few times in testing without a known cause. One cause was found and fixed here, there may be more.
 
-If it crashes, open an issue with `mods/ViceHook.log` and `mods/ViceHook-crash.txt`, copied **before** you start the game again. Remove your Windows user name from them first: the paths can contain it.
+If it crashes, send me `vise.log`, copied **before** you start the game again. Take your Windows user name out of it first.
 
-## Visual effect
+## Remove
 
-`Rewind-effet.txt` is created next to `Rewind.asi` the first time, and read again at every rewind (French key names are also accepted):
+Close the game and delete `plugins\Mandom.asi`, `plugins\Mandom.ini`, `plugins\Mandom-watch.txt`, `mods\stream\mandom` and `mods\textures\mandom`. Take the watch off and save before you do.
 
-| Key | What it sets | Values |
-|---|---|---|
-| `effect` | the effect | `sandevistan`, `basic`, `none` |
-| `style` | the colours | `edgerunners`, `red`, `rgb` (rainbow) |
-| `background_strength` | how strongly the background is tinted | `0` to `100` |
-| `copies` | trailing copies | `0` to `16` |
-| `spacing` | distance between two copies, in metres | e.g. `0.45` |
-| `duration` | seconds before a copy fades | e.g. `1.6` |
-| `background`, `copy_start`, `copy_middle`, `copy_end` | your own colours: background, first, middle and last copy | `RRGGBB` |
+## Build it
 
-## Build it yourself
+Visual Studio 2022 (MSVC x64) and CMake 3.21 or newer. In Git Bash, `./b.sh` builds and runs the tests, `./pack.sh` makes the zip.
 
-Visual Studio 2022 (MSVC x64) and CMake 3.21 or newer:
+`src/plugin.cpp` is the main loop, `src/mandom.cpp` the timing of a turn, `src/watch.cpp` the wardrobe, `src/lines.cpp` what he says and when, `src/effect.cpp` the picture and the settings. The rest is mostly Tenet-VI. The scripts in `assets/make` made the model, the picture and the sounds; what they were made from is not in here.
 
-```bash
-cmake -B build -A x64
-cmake --build build --config Release -- -m
-ctest --test-dir build -C Release --output-on-failure
-```
+## Credits
 
-Or `./b.sh` in Git Bash, which does all three. The result is `build/Release/Rewind.asi`. On GitHub, **Actions > Build > Run workflow** builds a zip ready to install.
+- [Tenet-VI](https://github.com/Wilnox23/Tenet-VI) by **Wilnox23**, GPL-3.0. Mandom is GPL-3.0 too ([LICENSE](./LICENSE))
+- **VISE / ViceHook** SDK by Ethan Aldrich, [MIT](./SDK/LICENSE-vicehook)
+- **GTA VI NativeDB**, [CC BY 4.0](./SDK/LICENSE-nativedb)
+- **Kerosene**, [MIT](./licenses/Kerosene-MIT.txt): police records (Gamen0ut), putting clothes on (nvianin, arcalone)
+- **MinHook** by Tsuda Kageyu, [BSD-2-Clause](./licenses/MinHook-BSD.txt)
+- **Clairikus** for the wardrobe natives, **Leonida Outfitters** for how a watch gets on the right wrist, **Modmee** for the clothing writer the model was saved with (GPL-3.0)
+- *JoJo's Bizarre Adventure: Steel Ball Run* by **Hirohiko Araki** (Shueisha): the lettering, the bubbles, the dial and the Stand
+- *JoJo: Eyes of Heaven* and *All-Star Battle R* by **CyberConnect2** (Bandai Namco): the time stop, the ticking and the voice
+- [Clock wind sounds](https://opengameart.org/content/clock-wind-sounds) by Brian MacIntosh, CC0
+- The bubbles are set in Shippori Antique and Zen Kaku Gothic, both OFL
 
-```text
-licenses/               licence of Kerosene, for the zip
-SDK/                    ViceHook headers, library and offline simulator
-src/plugin.cpp          main loop: record, rewind, let go
-src/timeline.h          the last 15 seconds, and what lies between two moments
-src/world.*             the game's people, vehicles, objects, projectiles and marks
-src/poses.*             skeletons, wheels and cloth
-src/particles.*         smoke and fire
-src/explosions.*        explosions undone or resumed
-src/audio.*             sound backwards
-src/tasks.*             what people were doing
-src/police.*, stats.*, clothes.*   wanted records, statistics, outfit
-src/effect.*            the visual effect
-src/*test.cpp           offline tests
-lab/lab.cpp             RewindLab.asi, scenes for testing in the game (not needed to play)
-```
-
-## Licence and credits
-
-- Tenet-VI is under the **GNU GPL-3.0** ([LICENSE](./LICENSE)).
-- **ViceHook SDK** (`SDK/`): MIT, © 2026 Ethan Aldrich ([licence](./SDK/LICENSE-vicehook)).
-- **GTA VI NativeDB** (`SDK/inc/natives.h`), from ScriptHook VI: CC BY 4.0 ([licence](./SDK/LICENSE-nativedb)).
-- **Kerosene** (MIT): layout of the police records (`src/police.cpp`, research by Gamen0ut) and how clothes are put on (`src/clothes.cpp`, research by nvianin and arcalone) ([licence](./licenses/Kerosene-MIT.txt)).
-
-Not affiliated with Rockstar Games or Take-Two Interactive.
+Not affiliated with Rockstar Games, Take-Two Interactive or any of the above.

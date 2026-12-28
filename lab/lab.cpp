@@ -1,4 +1,4 @@
-// The test bench: reads one command from mods/RewindLab.txt (then empties it), acts, and logs what the world is like.
+// The test bench: reads one command from mods/MandomLab.txt (then empties it), acts, and logs what the world is like.
 //   mark            remember the place, bones, health and damage of everything around
 //   compare         how far everything is from the mark; objects, engines, doors, locks and sirens too, the worst by name
 //   boom TYPE M     an explosion M metres ahead of the camera
@@ -312,7 +312,7 @@ bool gameInFront() {
 
 void main_() {
     LOG("loaded");
-    const std::wstring file = beside(L"RewindLab.txt");
+    const std::wstring file = beside(L"MandomLab.txt");
     bool god = false, keyWas = false;
     double looked = 0, release = 0, watch = 0, told = 0;
     for (;; WAIT(0)) {
@@ -521,7 +521,7 @@ void main_() {
             for (size_t i = 0; i < all.size(); i++) LOG("owned %zu: %08x slot %08x%s", i, all[i].item, all[i].slot, all[i].worn ? " WORN" : "");
         } else if (word == "look") {  // 0: kept in a file (the wardrobe too); 1: put back from it
             clothes::install();
-            const std::wstring kept = beside(L"RewindLab-look.txt");
+            const std::wstring kept = beside(L"MandomLab-look.txt");
             const auto all = clothes::wardrobe(me);
             if (a == 0) {
                 std::ofstream out(kept);

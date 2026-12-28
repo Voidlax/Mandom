@@ -201,9 +201,30 @@ std::shared_ptr<const Look> read(Ped player, double t) {
     return g_last = look;
 }
 
+struct { std::shared_ptr<const Look> then, now; } g_kept;
+
 void forget() {
     g_going = {};
     g_last = nullptr;
+    g_kept = {};
+}
+
+std::shared_ptr<const Look> keeping(Ped player, const std::shared_ptr<const Look>& then, uint32_t category, uint32_t slot) {
+    if (!then || then == g_kept.then) return then ? g_kept.now : then;
+    std::vector<Piece> before, now;
+    for (const Piece& p : then->pieces) if (p.category == category) before.push_back(p);
+    for (const Piece& p : pieces(player)) if (p.category == category) now.push_back(p);
+    g_kept = {then, then};
+    if (before == now) return then;
+    auto look = std::make_shared<Look>(*then);
+    look->pieces.erase(std::remove_if(look->pieces.begin(), look->pieces.end(), [&](const Piece& p) { return p.category == category; }), look->pieces.end());
+    look->pieces.insert(look->pieces.end(), now.begin(), now.end());
+    for (const Owned& o : wardrobe(player)) {
+        if (o.slot != slot) continue;
+        look->worn.erase(std::remove(look->worn.begin(), look->worn.end(), o.id), look->worn.end());
+        if (o.worn) look->worn.push_back(o.id);
+    }
+    return g_kept.now = look;
 }
 
 // The game dresses the character again a moment after this: goTo holds on until that is over.

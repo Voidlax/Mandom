@@ -11,17 +11,10 @@ jobs:
       - run: cmake -B build -A x64
       - run: cmake --build build --config Release -- -m
       - run: ctest --test-dir build -C Release --output-on-failure
-      - name: Gather the zip
+      - run: ./pack.sh
         shell: bash
-        run: |
-          mkdir -p zip/licenses
-          cp build/Release/Rewind.asi README.md README.fr.md zip/
-          cp licenses/Kerosene-MIT.txt zip/licenses/
-          cp LICENSE zip/licenses/Tenet-VI-GPL3.txt
-          cp SDK/LICENSE-vicehook zip/licenses/ViceHook-MIT.txt
-          cp SDK/LICENSE-nativedb zip/licenses/NativeDB-CC-BY.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: Rewind
-          path: zip/
+          name: Mandom
+          path: dist/*.zip
           if-no-files-found: error

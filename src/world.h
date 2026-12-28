@@ -35,6 +35,15 @@ struct Moved {
 int screenEffects(uint32_t* out, int cap);  // the hashes of the effects on the screen now (flashes, blurs, tints)
 int movedObjects(const Vector3& here, float radius, double clock, Moved* out, int cap);
 
+// How is E held? By a ped (BY: which, and where), set down (the game then says it is attached, but to nothing), or on anything else.
+enum class Hold { No, Ped, SetDown, Other };
+Hold holdOf(const Entity& e, Mount* by);
+// When E came into the world, as movedObjects saw it; -1 when it was there before.
+double bornAt(const Entity& e);
+// The doors of buildings within RADIUS, sliding ones too: what the game's door natives take. After movedObjects.
+int doorsNear(const Vector3& here, float radius, uint64_t* out, int cap);
+bool isDoorThere(uint64_t door);
+
 // Exact broken count (broken flag + missing fragCacheEntry groups) for a tracked object; -1 when build isn't known.
 int objectBrokenCount(const Entity& e);
 int16_t objectGroups(const Entity& e);

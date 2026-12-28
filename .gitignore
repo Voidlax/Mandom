@@ -1,5 +1,6 @@
 # Build outputs
 build/
+dist/
 out/
 .vs/
 *.user
@@ -19,10 +20,10 @@ out/
 # Runtime logs, screenshots, and local test files
 *.log
 shot-*.png
-RewindLab.txt
-RewindLab-look.txt
-Rewind-effet.txt
-Rewind-trace.txt
+MandomLab.txt
+MandomLab-look.txt
+Mandom.ini
+Mandom-trace.txt
 
 # OS / editor noise
 .DS_Store

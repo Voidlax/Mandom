@@ -240,5 +240,70 @@ int main() {
     CHECK(g_clothDetour(cloth) == 1 && g_step < 0.034f);
     poses::clothTime(1);
     CHECK(g_clothDetour(cloth) == 1 && g_step == 0.016f);
+
+    // The hand to the watch, on someone with arms.
+    constexpr int kMany = 360;
+    static float rows2[(2 * kMany + 1) * 12 + kMany / 2 + 4];
+    static uint8_t skeleton2[0x200], part2[0x80];
+    static int16_t parents2[kMany];
+    static struct { int id, parent; Vector3 at; } const kMan[] = {
+        {0, -1, {0, 0, 0}}, {1, 0, {0, 0, 0}}, {112, 1, {0, 0, 0.32f}}, {113, 112, {0, 0, 0.50f}},
+        {115, 113, {0.19f, 0, 0.46f}}, {116, 115, {0.24f, -0.03f, 0.18f}}, {117, 116, {0.25f, 0.05f, -0.07f}}, {153, 117, {0.25f, 0.08f, -0.15f}},
+        {340, 113, {-0.19f, 0, 0.46f}}, {341, 340, {-0.24f, -0.03f, 0.18f}}, {342, 341, {-0.25f, 0.05f, -0.07f}}, {357, 342, {-0.25f, 0.08f, -0.15f}}};
+    void *r2 = rows2, *p2 = part2, *up2 = parents2;
+    memcpy(skeleton2, &r2, 8), memcpy(skeleton2 + 0x18, &p2, 8), memcpy(part2 + 0x40, &up2, 8);
+    *reinterpret_cast<int*>(skeleton2 + 0x14) = 1;
+    *reinterpret_cast<int*>(skeleton2 + 0x1D0) = *reinterpret_cast<int*>(skeleton2 + 0x1D8) = kMany;
+    *reinterpret_cast<uint16_t*>(part2 + 0x6C) = kMany;
+    auto* map3 = reinterpret_cast<int16_t*>(rows2 + (2 * kMany + 1) * 12);
+    for (int i = 0; i < kMany; i++) map3[i] = static_cast<int16_t>(i), parents2[i] = static_cast<int16_t>(i ? 0 : -1);
+    const auto stand = [&](float side, bool lying) {  // SIDE -1: the arms' numbers the other way round
+        for (int i = 0; i < 2 * kMany + 1; i++) rows2[i * 12 + 3] = 1, rows2[i * 12 + 8] = rows2[i * 12 + 9] = rows2[i * 12 + 10] = 1;
+        for (const auto& m : kMan) {
+            float* row = rows2 + (kMany + 1 + m.id) * 12;
+            row[4] = m.at.x * side, row[5] = lying ? m.at.z : m.at.y, row[6] = lying ? m.at.y : m.at.z;
+            parents2[m.id] = static_cast<int16_t>(m.parent);
+        }
+        return poses::read(ped);
+    };
+    put(0x4E258A0, "", 0, reinterpret_cast<void*>(+[](void*) -> void* { return skeleton2; }));
+    const auto of = [](const std::shared_ptr<const Pose>& p, int id) {
+        for (size_t i = 0; i < p->bones.size(); i++) if ((*p->boneIds)[i] == id) return p->bones[i];
+        CHECK(false);
+        return Bone{};
+    };
+    const auto apart = [&](const std::shared_ptr<const Pose>& p, int a, int b) {
+        const Bone x = of(p, a), y = of(p, b);
+        return std::sqrt((x.p[0] - y.p[0]) * (x.p[0] - y.p[0]) + (x.p[1] - y.p[1]) * (x.p[1] - y.p[1]) + (x.p[2] - y.p[2]) * (x.p[2] - y.p[2]));
+    };
+    for (const float side : {1.0f, -1.0f}) {
+        const int right = side > 0 ? 117 : 342, left = side > 0 ? 342 : 117;
+        const auto still = stand(side, false);
+        CHECK(still && still->bones.size() == kMany && poses::wind(ped, still, 0) == still);
+        Bone before = of(still, right);
+        Vector3 watch{};
+        CHECK(poses::watchAt(*still, &watch) && watch.x > 0.2f && std::fabs(watch.z + 0.07f - 0.022f) < 0.01f);
+        for (int i = 1; i <= 20; i++) {
+            const auto wound = poses::wind(ped, still, i / 20.0f);
+            CHECK(wound != still);
+            // Nothing gets longer, nothing but the arms moves, and the hand never jumps.
+            for (const auto& m : kMan) {
+                if (m.id > 113) CHECK(std::fabs(apart(wound, m.id, m.parent) - apart(still, m.id, m.parent)) < 0.002f);
+                else CHECK(memcmp(of(wound, m.id).p, of(still, m.id).p, 12) == 0);
+            }
+            const Bone now = of(wound, right);
+            CHECK(std::fabs(now.p[0] - before.p[0]) + std::fabs(now.p[1] - before.p[1]) + std::fabs(now.p[2] - before.p[2]) < 0.12f);
+            before = now;
+            if (i < 20) continue;
+            // Before the belly, the watch turned up, the other hand over it, both elbows below the shoulders.
+            CHECK(std::fabs(now.p[0] - 0.09f) < 0.02f && std::fabs(now.p[1] - 0.29f) < 0.02f && std::fabs(now.p[2] - 0.225f) < 0.02f);
+            CHECK(of(wound, left).p[2] > now.p[2] && apart(wound, left, right) < 0.16f);
+            CHECK(of(wound, 116).p[2] < 0.30f && of(wound, 341).p[2] < 0.36f);
+        }
+    }
+    const auto lying = stand(1, true);
+    CHECK(poses::wind(ped, lying, 1) == lying);
+    Vector3 none{};
+    CHECK(!poses::watchAt(Pose{}, &none));
     puts("poses: ok");
 }

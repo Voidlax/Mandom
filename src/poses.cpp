@@ -9,6 +9,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace poses {
@@ -62,6 +63,12 @@ std::shared_mutex g_lock;
 std::atomic<bool> g_any{false};
 std::atomic<int> g_passes, g_applied, g_remapped, g_other, g_wheeled, g_followed, g_framed, g_copied;
 thread_local uint8_t* t_lastSkeleton = nullptr;
+std::atomic<const uint8_t*> g_handOn{nullptr};
+std::atomic<int> g_handCase{-1}, g_handBone{-1};
+std::atomic<float> g_handTurn{0};
+thread_local uint8_t* t_handSkeleton = nullptr;
+constexpr float kHandOut = 0.0567f;  // metres from the bone of the case to the middle of the hand
+constexpr int kWatchBones = 5;
 
 float* locals(uint8_t* skeleton) {
     return reinterpret_cast<float*>(*reinterpret_cast<uint8_t**>(skeleton));
@@ -560,7 +567,125 @@ uint8_t onClothJob(uint8_t* job) {
     return done;
 }
 
-void onPass(uint8_t* skeleton, void* frame, void* places) {
+// Last of all, whatever pose is held. The bone only counts when it is one of a watch.
+void turnHand(uint8_t* skeleton) {
+    __try {
+        const int count = *reinterpret_cast<int*>(skeleton + kCount), parts = *reinterpret_cast<int*>(skeleton + kParts);
+        const int on = g_handCase, turns = g_handBone;
+        if (count <= 0 || count > kMaxBones || on < 0 || turns < 0) return;
+        int first = 0, bones = 0;
+        for (int i = 0; i < parts && i < kMaxParts; i++, first += bones) {
+            bones = *reinterpret_cast<uint16_t*>(*reinterpret_cast<uint8_t**>(skeleton + kPart + i * 8) + kPartBones);
+            if (turns < first + bones) break;
+        }
+        if (bones != kWatchBones || turns < first || turns >= first + bones || on >= first) return;
+        const uint16_t* map = mapOf(skeleton, count);
+        if (map[on] >= count || map[turns] >= count) return;
+        const float* c = rows(skeleton, count) + map[on] * (kRow / 4);
+        float* h = rows(skeleton, count) + map[turns] * (kRow / 4);
+        const float x = c[0], y = c[1], z = c[2], w = c[3], s = std::sin(g_handTurn / 2), k = std::cos(g_handTurn / 2);
+        if (!validRow(c)) return;
+        h[0] = x * k - z * s, h[1] = y * k + w * s, h[2] = z * k + x * s, h[3] = w * k - y * s;
+        h[4] = c[4] + kHandOut * 2 * (x * y - w * z), h[5] = c[5] + kHandOut * (1 - 2 * (x * x + z * z)), h[6] = c[6] + kHandOut * 2 * (y * z + w * x);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+Vector3 add(const Vector3& a, const Vector3& b, float k = 1) { return Vector3{a.x + b.x * k, a.y + b.y * k, a.z + b.z * k}; }
+float dotOf(const Vector3& a, const Vector3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+Vector3 crossOf(const Vector3& a, const Vector3& b) { return Vector3{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+Vector3 unitOf(const Vector3& a) { const float l = std::sqrt(std::max(dotOf(a, a), 1e-12f)); return Vector3{a.x / l, a.y / l, a.z / l}; }
+Quat round(const Vector3& axis, float angle) { const float s = std::sin(angle / 2); return {axis.x * s, axis.y * s, axis.z * s, std::cos(angle / 2)}; }
+// The shortest way from A to B, HOW much of it.
+Quat between(const Vector3& a, const Vector3& b, float how) {
+    const Vector3 u = unitOf(a), v = unitOf(b), axis = crossOf(u, v);
+    const float s = std::sqrt(dotOf(axis, axis)), angle = std::atan2(s, dotOf(u, v));
+    return s < 1e-5f ? Quat{0, 0, 0, 1} : round(unitOf(axis), angle * how);
+}
+
+std::atomic<bool> g_swap{false};
+std::atomic<int> g_swapBones[2][5];
+
+// Each arm does what the other one did, and the right wrist is where the left one was. The shoulders tear, so only for a
+// camera that looks at a wrist and nothing else.
+void swapArms(uint8_t* skeleton) {
+    __try {
+        const int count = *reinterpret_cast<int*>(skeleton + kCount), parts = *reinterpret_cast<int*>(skeleton + kParts);
+        if (count <= 0 || count > kMaxBones) return;
+        static thread_local uint8_t strap[2048];
+        memset(strap, 0, sizeof(strap));
+        int bones = 0;
+        for (int i = 0; i < parts && i < kMaxParts; i++) {
+            const int n = *reinterpret_cast<uint16_t*>(*reinterpret_cast<uint8_t**>(skeleton + kPart + i * 8) + kPartBones);
+            if (i && n == kWatchBones && bones + n <= 2048) memset(strap + bones, 1, n);
+            bones += n;
+        }
+        bones = std::min(bones, 2048);
+        const uint16_t* map = mapOf(skeleton, count);
+        float* base = rows(skeleton, count);
+        Vector3 at[2][5];
+        for (int s = 0; s < 2; s++)
+            for (int i = 0; i < 5; i++) {
+                const int b = g_swapBones[s][i];
+                if (b <= 0 || b >= bones || map[b] >= count) return;
+                const float* r = base + map[b] * (kRow / 4);
+                if (!validRow(r)) return;
+                at[s][i] = Vector3{r[4], r[5], r[6]};
+            }
+        // Where they go: as in a mirror, and the right wrist to where the left one is.
+        Vector3 to[2][5];
+        for (int s = 0; s < 2; s++)
+            for (int i = 0; i < 5; i++) {
+                to[s][i] = Vector3{-at[1 - s][i].x, at[1 - s][i].y, at[1 - s][i].z};
+                if (s) to[s][i].x += 2 * at[0][2].x;
+            }
+        // Along the hand, and out of its back.
+        const auto facing = [](const Vector3 (&p)[5], int s, Vector3* z) {
+            const Vector3 side = add(p[3], p[4], -1), y = unitOf(add(add(p[3], p[4]), p[2], -2));
+            *z = unitOf(s ? crossOf(y, side) : crossOf(side, y));
+            return y;
+        };
+        Quat turn[2][3];
+        for (int s = 0; s < 2; s++) {
+            Vector3 up, upThere;
+            const Vector3 along = facing(at[s], s, &up), alongThere = facing(to[s], s, &upThere);
+            const Quat first = between(along, alongThere, 1);
+            const Vector3 now = turned(first, up);
+            turn[s][2] = round(alongThere, std::atan2(dotOf(crossOf(now, upThere), alongThere), dotOf(now, upThere))) * first;
+            for (int i = 1; i >= 0; i--) {
+                const Vector3 mine = add(at[s][i + 1], at[s][i], -1), there = add(to[s][i + 1], to[s][i], -1);
+                turn[s][i] = between(turned(turn[s][i + 1], mine), there, 1) * turn[s][i + 1];
+            }
+        }
+        int onRight = -1;
+        if (const int c = g_handCase; c > 0 && c < bones && map[c] < count && validRow(base + map[c] * (kRow / 4))) {
+            const float* r = base + map[c] * (kRow / 4);
+            const Vector3 case_{r[4], r[5], r[6]}, l = add(case_, at[0][2], -1), n = add(case_, at[1][2], -1);
+            onRight = dotOf(n, n) < dotOf(l, l);
+        }
+        static thread_local uint8_t done[kMaxBones];
+        memset(done, 0, count);
+        for (int b = 0; b < bones; b++) {
+            const int r = map[b];
+            if (r >= count || done[r]) continue;
+            int s = -1, i = 0;
+            // The watch hangs on neither arm: it is put on a wrist by itself.
+            const int watch = g_handCase;
+            if (watch > 0 && watch < bones && map[watch] < count && (b == watch || strap[b] || parentOf(skeleton, b) == watch)) s = onRight, i = 1;
+            for (int up = b, k = 0; k < 64 && up >= 0 && up < bones && s < 0; k++, up = parentOf(skeleton, up))
+                for (int n = 0; n < 6; n++) if (up == g_swapBones[n / 3][n % 3]) s = n / 3, i = n % 3;
+            float* o = base + r * (kRow / 4);
+            if (s < 0 || !validRow(o)) continue;
+            done[r] = 1;
+            const Vector3 p = add(to[s][i], turned(turn[s][i], Vector3{o[4] - at[s][i].x, o[5] - at[s][i].y, o[6] - at[s][i].z}));
+            const Quat q = turn[s][i] * turnOfRow(o);
+            o[0] = q.x, o[1] = q.y, o[2] = q.z, o[3] = q.w, o[4] = p.x, o[5] = p.y, o[6] = p.z;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void passed(uint8_t* skeleton, void* frame, void* places) {
     t_lastSkeleton = nullptr;
     g_pass(skeleton, frame, places);
     g_passes++;
@@ -578,7 +703,13 @@ void onPass(uint8_t* skeleton, void* frame, void* places) {
     if (held.ped && held.weight >= 1 && frame && places) tellClothes(skeleton, static_cast<float*>(frame), static_cast<const uint16_t*>(places));
 }
 
-void onPostPass(void* animComp, float dt, void* ctx) {
+void onPass(uint8_t* skeleton, void* frame, void* places) {
+    passed(skeleton, frame, places);
+    t_handSkeleton = skeleton && skeleton == g_handOn ? skeleton : nullptr;
+    if (t_handSkeleton) turnHand(skeleton);
+}
+
+void postPassed(void* animComp, float dt, void* ctx) {
     uint8_t* skel = t_lastSkeleton;
     t_lastSkeleton = nullptr;
     g_postPass(animComp, dt, ctx);
@@ -591,6 +722,13 @@ void onPostPass(void* animComp, float dt, void* ctx) {
         held = it->second;
     }
     applyHeld(skel, held.pose.get(), held.weight, false);
+}
+
+void onPostPass(void* animComp, float dt, void* ctx) {
+    uint8_t* skeleton = std::exchange(t_handSkeleton, nullptr);
+    postPassed(animComp, dt, ctx);
+    if (skeleton && g_swap) swapArms(skeleton);
+    if (skeleton) turnHand(skeleton);
 }
 
 uint8_t* skeletonOfWheels(uint8_t* wheels) {
@@ -616,27 +754,41 @@ void onWheels(uint8_t* wheels) {
     if (applyHeld(skeleton, held.pose.get(), held.weight, false)) g_wheeled++;
 }
 
+// Where another mod already jumps from, ours goes in front of its and calls on to it.
+int hookOver(HMODULE module, size_t at, void* ours, void** theirs, const char* expected) {
+    uint8_t there[12];
+    memcpy(there, g_game + at, sizeof(there));
+    const bool jump = there[0] == 0xE9;
+    return hookInstall(module, g_game + at, ours, theirs, jump ? reinterpret_cast<const char*>(there) : expected, 12);
+}
+
 }  // namespace
+
+bool taken() {
+    size_t size = 0;
+    const auto* game = static_cast<const uint8_t*>(getGameImage(&size));
+    return game && size > kPass && game[kPass] == 0xE9;
+}
 
 bool install(HMODULE module) {
     size_t size = 0;
     if (getGameVersion() != 1794606036 || !(g_game = static_cast<uint8_t*>(getGameImage(&size)))) return false;
     if (memcmp(g_game + kEntityOf, "\x41\x57\x41\x56\x41\x54\x56\x57\x53\x48\x83\xec\x38", 13) || memcmp(g_game + kSkeletonOf, "\x56\x48\x83\xec\x20\x48\x89\xce\xe8", 9)) return false;
-    if (hookInstall(module, g_game + kPass, reinterpret_cast<void*>(&onPass), reinterpret_cast<void**>(&g_pass),
-                    "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53", 12) <= 0)
+    if (hookOver(module, kPass, reinterpret_cast<void*>(&onPass), reinterpret_cast<void**>(&g_pass),
+                    "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53") <= 0)
         return false;
     // Optional post-pass hook: re-applies the held pose after secondary controllers/hair/expressions run on the skeleton.
-    hookInstall(module, g_game + kPostPass, reinterpret_cast<void*>(&onPostPass), reinterpret_cast<void**>(&g_postPass),
-                "\x41\x56\x56\x57\x53\x48\x83\xec\x78\xc5\xf8\x29", 12);
-    hookInstall(module, g_game + kWheels, reinterpret_cast<void*>(&onWheels), reinterpret_cast<void**>(&g_wheels),
-                "\x41\x57\x41\x56\x41\x54\x56\x57\x55\x53\xb8\xa0", 12);
-    if (hookInstall(module, g_game + kPoseJob, reinterpret_cast<void*>(&onPoseJob), reinterpret_cast<void**>(&g_poseJob),
-                    "\x41\x57\x41\x56\x56\x57\x53\x48\x83\xec\x30\x48", 12) > 0)
-        hookInstall(module, g_game + kCopyJob, reinterpret_cast<void*>(&onCopyJob), reinterpret_cast<void**>(&g_copyJob),
-                    "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53", 12);
-    if (hookInstall(module, g_game + kClothJob, reinterpret_cast<void*>(&onClothJob), reinterpret_cast<void**>(&g_clothJob),
-                    "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53", 12) <= 0)
-        logLine("Rewind: the cloth's time is OFF");
+    hookOver(module, kPostPass, reinterpret_cast<void*>(&onPostPass), reinterpret_cast<void**>(&g_postPass),
+                "\x41\x56\x56\x57\x53\x48\x83\xec\x78\xc5\xf8\x29");
+    hookOver(module, kWheels, reinterpret_cast<void*>(&onWheels), reinterpret_cast<void**>(&g_wheels),
+                "\x41\x57\x41\x56\x41\x54\x56\x57\x55\x53\xb8\xa0");
+    if (hookOver(module, kPoseJob, reinterpret_cast<void*>(&onPoseJob), reinterpret_cast<void**>(&g_poseJob),
+                    "\x41\x57\x41\x56\x56\x57\x53\x48\x83\xec\x30\x48") > 0)
+        hookOver(module, kCopyJob, reinterpret_cast<void*>(&onCopyJob), reinterpret_cast<void**>(&g_copyJob),
+                    "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53");
+    if (hookOver(module, kClothJob, reinterpret_cast<void*>(&onClothJob), reinterpret_cast<void**>(&g_clothJob),
+                    "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53") <= 0)
+        logLine("Mandom: the cloth's time is OFF");
     return true;
 }
 
@@ -665,6 +817,127 @@ void hold(const Entity& e, std::shared_ptr<const Pose> pose, float weight) {
     if (const uint8_t* skeleton = skeletonGuarded(e, &ped)) g_next[skeleton] = {std::move(pose), weight, ped, std::make_shared<Double>()};
 }
 
+// Whose child each bone is, as many as there are.
+static int parentsOf(const Entity& e, uint32_t partsHash, int16_t* out) {
+    __try {
+        uint8_t* skeleton = skeletonOf(e);
+        if (!skeleton || !*reinterpret_cast<uint8_t**>(skeleton)) return 0;
+        uint32_t now = 0;
+        const int bones = std::min(readParts(skeleton, nullptr, nullptr, &now), 2048);
+        if (now != partsHash) return 0;
+        for (int b = 0; b < bones; b++) out[b] = static_cast<int16_t>(parentOf(skeleton, b));
+        return bones;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+namespace {
+struct Arm { uint16_t upper, fore, hand; };
+Arm g_arms[2] = {{115, 116, 117}, {340, 341, 342}};
+uint16_t g_hips = 1, g_chest = 112;
+}  // namespace
+
+void armsAre(const int (&b)[8]) {
+    for (const int i : b) if (i <= 0 || i >= 2048) return;
+    const auto to = [&](int i) { return static_cast<uint16_t>(b[i]); };
+    g_hips = to(0), g_chest = to(1), g_arms[0] = {to(2), to(3), to(4)}, g_arms[1] = {to(5), to(6), to(7)};
+}
+
+bool watchAt(const Pose& pose, Vector3* at) {
+    if (!pose.boneIds || pose.boneIds->size() != pose.bones.size()) return false;
+    Vector3 found[2][3];
+    int has = 0;
+    for (size_t r = 0; r < pose.bones.size(); r++)
+        for (int i = 0; i < 6; i++) {
+            const Arm& a = g_arms[i / 3];
+            if ((*pose.boneIds)[r] != (i % 3 == 0 ? a.upper : i % 3 == 1 ? a.fore : a.hand) || unread(pose.bones[r])) continue;
+            const float* p = pose.bones[r].p;
+            found[i / 3][i % 3] = Vector3{p[0], p[1], p[2]}, has |= 1 << i;
+        }
+    if (has != 63) return false;
+    const Vector3* right = found[found[0][0].x > found[1][0].x ? 0 : 1];
+    *at = add(right[2], unitOf(add(right[2], right[1], -1)), -0.022f);
+    return true;
+}
+
+bool bonesAt(const Pose& pose, const uint16_t* ids, int count, Vector3* at) {
+    if (!pose.boneIds || pose.boneIds->size() != pose.bones.size()) return false;
+    static int rowOf[2048];
+    std::fill(std::begin(rowOf), std::end(rowOf), -1);
+    for (size_t r = 0; r < pose.bones.size(); r++)
+        if ((*pose.boneIds)[r] < 2048 && !unread(pose.bones[r])) rowOf[(*pose.boneIds)[r]] = static_cast<int>(r);
+    for (int i = 0; i < count; i++) {
+        const int r = ids[i] < 2048 ? rowOf[ids[i]] : -1;
+        if (r < 0) return false;
+        at[i] = Vector3{pose.bones[r].p[0], pose.bones[r].p[1], pose.bones[r].p[2]};
+    }
+    return true;
+}
+
+std::shared_ptr<const Pose> wind(const Entity& e, const std::shared_ptr<const Pose>& pose, float how) {
+    if (!g_pass || !pose || !pose->boneIds || pose->boneIds->size() != pose->bones.size() || how <= 0.001f) return pose;
+    static int16_t parents[2048];
+    const int bones = parentsOf(e, pose->partsHash, parents);
+    if (bones <= std::max(g_arms[0].hand, g_arms[1].hand)) return pose;
+    static int rowOf[2048];
+    std::fill(rowOf, rowOf + bones, -1);
+    for (size_t r = 0; r < pose->boneIds->size(); r++)
+        if ((*pose->boneIds)[r] < bones && !unread(pose->bones[r])) rowOf[(*pose->boneIds)[r]] = static_cast<int>(r);
+    for (const int b : {int{g_hips}, int{g_chest}, int{g_arms[0].upper}, int{g_arms[0].fore}, int{g_arms[0].hand}, int{g_arms[1].upper}, int{g_arms[1].fore}, int{g_arms[1].hand}})
+        if (rowOf[b] < 0) return pose;
+    // On B, or on something that is.
+    const auto on = [&](int b, int what) {
+        for (int k = 0; k < 64 && b >= 0 && b < bones; k++, b = parents[b]) if (b == what) return true;
+        return false;
+    };
+    auto out = std::make_shared<Pose>(*pose);
+    out->locals.clear();
+    const auto at = [&](int b) { const float* p = out->bones[rowOf[b]].p; return Vector3{p[0], p[1], p[2]}; };
+    const Vector3 one = at(g_arms[0].upper), two = at(g_arms[1].upper);
+    const Vector3 back = add(at(g_chest), at(g_hips), -1);
+    if (unitOf(back).z < 0.8f || std::fabs(one.x - two.x) < 0.15f) return pose;  // sitting on the ground, swimming, falling
+    for (const Arm& a : g_arms) {
+        const Vector3 u = add(at(a.fore), at(a.upper), -1), f = add(at(a.hand), at(a.fore), -1);
+        const float lu = std::sqrt(dotOf(u, u)), lf = std::sqrt(dotOf(f, f));
+        if (lu < 0.18f || lu > 0.40f || lf < 0.16f || lf > 0.38f || !on(a.hand, a.fore) || !on(a.fore, a.upper)) return pose;
+    }
+    const auto turn = [&](int root, const Vector3& about_, const Quat& q) {
+        for (int b = 0; b < bones; b++) {
+            if (rowOf[b] < 0 || !on(b, root)) continue;
+            Bone& o = out->bones[rowOf[b]];
+            const Vector3 p = add(about_, turned(q, Vector3{o.p[0] - about_.x, o.p[1] - about_.y, o.p[2] - about_.z}));
+            const Quat r = q * Quat{o.q[0] / 32767.0f, o.q[1] / 32767.0f, o.q[2] / 32767.0f, o.q[3] / 32767.0f};
+            o.p[0] = p.x, o.p[1] = p.y, o.p[2] = p.z;
+            o.q[0] = pack(r.x), o.q[1] = pack(r.y), o.q[2] = pack(r.z), o.q[3] = pack(r.w);
+        }
+    };
+    // Where the hand goes, the elbow down and out of the way of the body.
+    const auto reach = [&](const Arm& a, Vector3 to, const Vector3& elbowWay, float much) {
+        const Vector3 s = at(a.upper), u = add(at(a.fore), s, -1), f = add(at(a.hand), at(a.fore), -1);
+        const float lu = std::sqrt(dotOf(u, u)), lf = std::sqrt(dotOf(f, f));
+        const Vector3 way = add(to, s, -1), dir = unitOf(way);
+        const float d = std::clamp(std::sqrt(dotOf(way, way)), std::fabs(lu - lf) + 0.02f, lu + lf - 0.01f);
+        to = add(s, dir, d);
+        const float along = (lu * lu - lf * lf + d * d) / (2 * d), aside = std::sqrt(std::max(lu * lu - along * along, 0.0f));
+        const Vector3 bend = unitOf(add(elbowWay, dir, -dotOf(elbowWay, dir))), elbow = add(add(s, dir, along), bend, aside);
+        const Quat first = between(u, add(elbow, s, -1), 1);
+        const Quat second = between(turned(first, f), add(to, elbow, -1), much);
+        turn(a.upper, s, between(u, add(elbow, s, -1), much));
+        turn(a.fore, at(a.fore), second);
+    };
+    const bool first = one.x > two.x;  // the right one is on the side of X
+    const Arm &right = g_arms[first ? 0 : 1], &left = g_arms[first ? 1 : 0];
+    const Vector3 mid{(one.x + two.x) / 2, (one.y + two.y) / 2, (one.z + two.z) / 2};
+    // The wrist comes up before the belly and rolls over until the watch looks up.
+    reach(right, add(mid, Vector3{0.09f, 0.29f, -0.235f}), Vector3{0.55f, -0.25f, -1}, how);
+    const Vector3 along = unitOf(add(at(right.hand), at(right.fore), -1));
+    turn(right.fore, at(right.fore), round(along, 0.8f * how));
+    const float late = std::clamp(how * 1.25f - 0.25f, 0.0f, 1.0f);  // the other hand a little after it
+    reach(left, add(add(at(right.hand), along, 0.105f), Vector3{0, 0, 1}, 0.070f), Vector3{-0.75f, -0.25f, -1}, late);
+    return out;
+}
+
 static void applyDirectGuarded(uint8_t* skeleton, const Pose* pose) {
     __try {
         applyHeld(skeleton, pose, 1.0f, true);
@@ -675,6 +948,16 @@ static void applyDirectGuarded(uint8_t* skeleton, const Pose* pose) {
 void applyDirect(const Entity& e, const std::shared_ptr<const Pose>& pose) {
     if (!g_pass || !pose) return;
     if (uint8_t* skeleton = skeletonGuarded(e)) applyDirectGuarded(skeleton, pose.get());
+}
+
+void hand(const Entity& e, int caseBone, int handBone, float turn) {
+    g_handCase = caseBone, g_handBone = handBone, g_handTurn = turn;
+    g_handOn = g_pass && (handBone >= 0 || g_swap) ? skeletonGuarded(e) : nullptr;
+}
+
+void swap(const int (*arms)[5]) {
+    if (arms) for (int i = 0; i < 10; i++) g_swapBones[i / 5][i % 5] = arms[i / 5][i % 5];
+    g_swap = arms != nullptr;
 }
 
 void show() {

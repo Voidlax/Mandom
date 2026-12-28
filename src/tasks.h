@@ -37,6 +37,10 @@ VehicleDoing readVehicle(const Entity& e, const VehicleDoing* before, bool wantC
 // Clears any unwanted T3 override (crash/brake/swerve) and restores or refreshes T0. True if anything was changed.
 bool restoreVehicle(const Entity& e, const VehicleDoing& then, bool forceFresh);
 
+// What a ped's hand is busy with while the body does something else: carrying a bottle, eating.
+Doing readHand(const Entity& e, const Doing* before);
+bool giveHand(const Entity& e, const Doing& then);
+
 int held();  // copies alive now
 void abandon();  // the game is gone or going: leave its memory alone
 

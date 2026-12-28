@@ -1,6 +1,7 @@
 // Offline unit test for the audio reverse ring buffer (audio.cpp).
 #include "audio.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +56,47 @@ int main() {
     CHECK(rb.pullReversedFloat(tail.data(), 400) == 400);
     // Frame 300 of pull = original frame 1499 - 300 = 1199.
     CHECK(std::fabs(tail[300 * 2] - 1199.0f) < 0.01f);
+
+    // Standing still is silent and stays where it is; then faster than it was recorded, and it lands where the world did.
+    audio::RingBuffer slow;
+    slow.init(48000, 1, 4);
+    std::vector<float> wave(48000 * 3);
+    for (size_t i = 0; i < wave.size(); i++) wave[i] = std::sin(i * 0.02f) * 0.5f;
+    slow.pushFloat(wave.data(), static_cast<uint32_t>(wave.size()));
+    CHECK(slow.last(0) == wave.back());
+    slow.startRewind(0);
+    std::vector<float> block(4800, 1.0f);
+    CHECK(slow.pullReversedFloat(block.data(), 4800) == 0 && block[0] == 0 && block[4799] == 0);
+    slow.setSpeed(1.5f);
+    float jump = 0, before = 0, most = 0;
+    for (int b = 0; b < 10; b++) {
+        slow.pullReversedFloat(block.data(), 4800);
+        for (const float v : block) jump = std::max(jump, std::fabs(v - before)), most = std::max(most, std::fabs(v)), before = v;
+    }
+    CHECK(jump < 0.02f && most > 0.45f && most < 0.51f);  // no click anywhere: the wave itself moves 0.015 a sample at that speed
+    slow.stopRewind(1.25);
+    CHECK(std::fabs(slow.recordedSeconds() - 1.75) < 1e-4);
+    slow.startRewind();
+    slow.stopRewind(99);
+    CHECK(slow.recordedSeconds() == 0);
+
+    // The watch's sounds: there, not too loud, no click at the end, the same every time.
+    for (int i = 0; i < audio::kMade; i++) {
+        const std::vector<float> v = audio::make(static_cast<audio::Voice>(i));
+        float peak = 0, sum = 0;
+        for (const float x : v) CHECK(std::isfinite(x)), peak = std::max(peak, std::fabs(x)), sum += x;
+        CHECK(v.size() > 4000 && peak > 0.25f && peak < 0.85f && std::fabs(sum / v.size()) < 0.02f && std::fabs(v.back()) < 1e-3f);
+        CHECK(v == audio::make(static_cast<audio::Voice>(i)));
+    }
+
+    // A sound file: what it says comes out, and only 48 kHz mono in 16 bit will do.
+    std::vector<uint8_t> file{'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ', 16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0,
+                              'L', 'I', 'S', 'T', 3, 0, 0, 0, 1, 2, 3, 0, 'd', 'a', 't', 'a', 4, 0, 0, 0, 0, 0x40, 0, 0x80};
+    CHECK((audio::readWav(file) == std::vector<float>{0.5f, -1.0f}));
+    file[52] = 200;  // says it is longer than it is
+    CHECK(audio::readWav(file).size() == 2);
+    file[22] = 2;
+    CHECK(audio::readWav(file).empty() && audio::readWav({}).empty());
 
     // Two streams with the same channel numbers never share a place.
     std::atomic<void*> known[audio::kMaxStreams] = {};

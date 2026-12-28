@@ -29,6 +29,8 @@ constexpr size_t kMake = 0x17F570, kOnCard = 0x80, kNames = 0x40;
 // An effect owns up to 32 clouds. Each frame it is updated (kEffect); once finished, the game asks to destroy it
 // (kDestroy) every frame until that is done, so refusing keeps it alive, empty and unseen, for a rewind to fill again.
 constexpr size_t kEffect = 0x511D60, kDestroy = 0x397570, kKill = 0x397460, kStop = 0x70C80, kCloudOf = 0x4ED1510;
+// The game takes an effect pack out of memory: it kills every effect made from that pack (kUnload), or all of them.
+constexpr size_t kUnload = 0x4ADEAD0, kUnloadAll = 0x4ADEAC0;
 constexpr size_t kEffectPool = 0xA92EA38, kEffectGenerations = 0xA92EA20, kEffectSize = 0x10A0;
 constexpr size_t kEffectPoolCap = 512;
 constexpr size_t kInUse = 0x400;            // in the generations' memory: a bit for each effect slot that is taken
@@ -105,6 +107,9 @@ std::unordered_map<uint8_t*, Effect> g_effects;
 std::unordered_map<uint8_t*, HeldEffect> g_held;  // finished effects kept alive for rewind
 EffectUpdate g_effect;
 EffectCall g_destroy;
+using Unload = void (*)(void*, void*, uint8_t*);
+Unload g_unload, g_unloadAll;
+thread_local bool t_unloading = false;  // what is destroyed now must really go, its data is about to be freed
 std::atomic<double> g_now{0}, g_target{0};
 std::atomic<bool> g_rewinding{false};
 std::atomic<int> g_emitters, g_points, g_gpu, g_restored, g_clipped, g_evicted;
@@ -312,11 +317,14 @@ void onEffect(uint8_t* effect, float dt, void* a, void* b) {
 void onDestroy(uint8_t* effect) {
     {
         std::lock_guard<std::mutex> lock(g_lock);
-        if (g_rewinding) return;
+        if (g_rewinding && !t_unloading) return;
         const double now = g_now.load();
         const auto it = g_held.find(effect);
         const auto known = g_effects.find(effect);
-        if (known != g_effects.end() && known->second.undone && known->second.generation == effectGenerationOf(effect)) {
+        if (t_unloading) {
+            g_held.erase(effect);
+            g_effects.erase(effect);
+        } else if (known != g_effects.end() && known->second.undone && known->second.generation == effectGenerationOf(effect)) {
             g_held.erase(effect);  // it never was: kept, its light would go on shining for the 15 s
             g_effects.erase(known);
         } else if (it != g_held.end()) {
@@ -360,6 +368,18 @@ void onDestroy(uint8_t* effect) {
         }
     }
     g_destroy(effect);
+}
+
+void onUnload(void* pack, void* a, uint8_t* effect) {
+    t_unloading = true;
+    g_unload(pack, a, effect);
+    t_unloading = false;
+}
+
+void onUnloadAll(void* pack, void* a, uint8_t* effect) {
+    t_unloading = true;
+    g_unloadAll(pack, a, effect);
+    t_unloading = false;
 }
 
 void onSpawn(uint8_t* cloud, void* effect, float dt, bool paused) {
@@ -426,7 +446,7 @@ void onBirth(uint8_t* cloud, void* effect, void* scratch, float dt) {
 template <class F> bool hook(HMODULE module, size_t rva, F detour, F* original, const char* bytes) {
     if (hookInstall(module, g_game + rva, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(original), bytes, 12) > 0) return true;
     char line[80];
-    snprintf(line, sizeof(line), "Rewind: smoke, no hook on game+0x%zX", rva);
+    snprintf(line, sizeof(line), "Mandom: smoke, no hook on game+0x%zX", rva);
     logLine(line);
     return false;
 }
@@ -444,6 +464,8 @@ bool install(HMODULE module) {
            hook(module, kBirth, &onBirth, &g_birth, "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53") &&
            hook(module, kEffect, &onEffect, &g_effect, "\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x55\x53") &&
            hook(module, kDestroy, &onDestroy, &g_destroy, "\x56\x48\x83\xec\x40\x31\xc0\x48\x89\xce\x48\x89") &&
+           hook(module, kUnload, &onUnload, &g_unload, "\x49\x8b\x00\x48\x8b\x09\x48\x8b\x40\x28\x48\x3b") &&
+           hook(module, kUnloadAll, &onUnloadAll, &g_unloadAll, "\x4c\x89\xc1\xe9\x98\x89\x8b\xfb\xcc\xcc\xcc\xcc") &&
            hook(module, kMake, &onMake, &g_make, "\x56\x57\x53\x48\x83\xec\x20\x48\x85\xc9\x0f\x84");
 }
 

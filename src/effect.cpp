@@ -2,11 +2,15 @@
 #include "natives.h"
 
 #include "effect.h"
+#include "pad.h"
+#include "stand.h"
 #include "poses.h"
+#include "wayin.h"
 #include "world.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +40,10 @@ struct Scene {
     Body bodies[kMostCopies + 1];  // the player first, then the copies
     float carCount, spare[3];
     Car cars[kMostCars + 1];  // the one the player is in, then its copies
+    float turn[4];  // the watch: 1 when it is one, seconds since the start, seconds left on the hand, how white the flash is
+    float dial[4];  // its middle from the middle of the top edge, its radius (heights of the screen), how solid
+    float beat[4];  // speed lines, the last tick, the picture of the hit, where the hand started
+    float stage[4];  // 0 stopped to 1 going back, how fast, how far the dial leans over, its arrow
 };
 
 // Four passes. "who" runs at the size the game draws at and says whose each texel is: the game's own stencil has the exact
@@ -45,7 +53,7 @@ const char kShader[] = R"(
 struct Capsule { float4 a, b; };
 struct Body { float4 box; float4 colour; Capsule caps[15]; };
 struct Car { float4 mid, right, ahead, up, box, colour; };
-cbuffer Scene : register(b0) { float4 world; float4 size; float4 mask; Body bodies[17]; float4 more; Car cars[7]; };
+cbuffer Scene : register(b0) { float4 world; float4 size; float4 mask; Body bodies[17]; float4 more; Car cars[7]; float4 turn; float4 dial; float4 beat; float4 stage; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float> depth : register(t1);
 Texture2D<uint2> stencil : register(t2);
@@ -53,7 +61,17 @@ Texture2D<uint> owners : register(t3);
 Texture2D<float4> halfGlow : register(t4);
 Texture2D<float4> glow : register(t5);
 SamplerState smooth : register(s0);
-float4 vs(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1); }
+struct Corner { float4 at : SV_Position; nointerpolation float gain : GAIN; };
+static const float3 kLuma = float3(0.299, 0.587, 0.114);
+static float gain = 1;  // at night everything is lifted, or there would be nothing to turn crimson
+Corner vs(uint id : SV_VertexID) {
+    Corner o = {float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1), 1};
+    if (turn.x <= 0) return o;
+    float sum = 0;
+    for (int i = 0; i < 240; i++) sum += min(dot(scene.Load(int3((float2(i % 20, i / 20) + 0.5) / float2(20, 12) * size.xy, 0)).rgb, kLuma), 0.5);
+    o.gain = clamp(0.24 / max(sum / 240, 0.01), 1, 4.5);
+    return o;
+}
 // A car has no mark of its own in the stencil: it is what stands in its box, less the ground under it.
 uint carAt(float3 there, float2 p) {
     float best = 0;
@@ -145,9 +163,179 @@ float4 down(float4 pos : SV_Position) : SV_Target {
     }
     return sum / all;
 }
-static const float3 kLuma = float3(0.299, 0.587, 0.114);
-float4 ps(float4 at : SV_Position) : SV_Target {
+)"  // a string this long has to be cut for the compiler
+R"(
+// ---- The watch, as on its two pages: stopped, a deep blue behind people in their own colours; going back, pink around
+// the dial and red farther out, people in ink with thin violet lines, and violet spikes from the edges.
+static const float3 kNight = float3(0.020, 0.020, 0.110), kInk = float3(0.055, 0.010, 0.075);
+float rand(float n) { return frac(sin(n * 127.1 + 11.7) * 43758.5453); }
+float rand2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+float cloud(float2 p) {
+    float2 i = floor(p), k = smoothstep(0, 1, p - i);
+    return lerp(lerp(rand2(i), rand2(i + float2(1, 0)), k.x), lerp(rand2(i + float2(0, 1)), rand2(i + 1), k.x), k.y);
+}
+float clouds(float2 p) { return cloud(p) * 0.5 + cloud(p * 2.3 + 7) * 0.3 + cloud(p * 5.1 + 3) * 0.2; }
+// Somebody, 1 or 0: anybody but a copy.
+float person(int2 at) {
+    at = clamp(at, 0, int2(mask.xy) - 1);
+    uint kind = stencil.Load(int3(at, 0)).y;
+    return (kind == 0x41 || kind == 0x45) && owners.Load(int3(at, 0)) < 2;
+}
+float people(float2 p) {
+    p -= 0.5;
+    int2 at = int2(floor(p));
+    float2 k = smoothstep(0, 1, p - at);
+    return lerp(lerp(person(at), person(at + int2(1, 0)), k.x), lerp(person(at + int2(0, 1)), person(at + 1), k.x), k.y);
+}
+// 1 over the metres is flat on anything flat: where it bends there is an edge.
+float outline(float2 uv, float ahead) {
+    float2 o = 0.8 / mask.xy;
+    float c = depth.SampleLevel(smooth, uv, 0), l = depth.SampleLevel(smooth, uv - float2(o.x, 0), 0), r = depth.SampleLevel(smooth, uv + float2(o.x, 0), 0);
+    float u = depth.SampleLevel(smooth, uv - float2(0, o.y), 0), d = depth.SampleLevel(smooth, uv + float2(0, o.y), 0);
+    float bend = abs(l + r - 2 * c) + abs(u + d - 2 * c);
+    return smoothstep(0.05, 0.22, bend / max(max(max(l, r), max(u, d)), 1e-7)) * (1 - smoothstep(18, 70, ahead));
+}
+float2 spin(float2 p, float a) { float s, c; sincos(a, s, c); return float2(c * p.x - s * p.y, s * p.x + c * p.y); }
+float lightAt(float2 uv) { return dot(scene.SampleLevel(smooth, uv, 0).rgb, kLuma); }
+// The picture's own drawing: x where it is darker than around (folds, seams, brows), y where it is lighter.
+float2 pen(float2 uv, float wide) {
+    float near = lightAt(uv), far = 0;
+    for (int i = 0; i < 8; i++) {
+        float2 d = spin(float2(wide, 0), i * 0.7853982 + 0.3) / size.xy;
+        near += lightAt(uv + d * 0.45) , far += lightAt(uv + d * 1.7);
+    }
+    near /= 9, far /= 8;
+    float bend = (far - near) / (max(far, near) + 0.035);
+    return float2(smoothstep(0.07, 0.20, bend), smoothstep(0.08, 0.24, -bend));
+}
+// Q from the dial's middle, thin triangles standing on the edges of the picture and pointing at it, drawn again twelve times a second.
+float4 spikes(float2 q, float2 uv, float strength) {
+    float far = length(q), turned = atan2(q.y, q.x) / 6.2831853 + 0.5;
+    float2 d = q / max(far, 1e-4), wide = float2(size.x / size.y, 1), mid = uv * wide - q;  // mid: the dial, from the top left corner
+    float2 most = float2(d.x > 0 ? wide.x - mid.x : mid.x, d.y > 0 ? 1 - mid.y : mid.y) / max(abs(d), 1e-4);
+    float edge = min(most.x, most.y), px = 1.2 / size.y, beat_ = floor(turn.y * 12);
+    float4 sum = 0;
+    for (int i = 0; i < 3; i++) {
+        float many = i == 0 ? 53 : i == 1 ? 89 : 131, at = turned * many + i * 0.37, cell = floor(at), r = rand(cell + i * 977), jump = rand(cell * 3 + beat_ * 31 + i * 71);
+        if (r < 0.34) continue;
+        float long_ = (0.10 + 0.40 * r * r) * (0.62 + 0.38 * jump) * strength * (i == 2 ? 0.8 : 1), u = (far - (edge - long_)) / max(long_, 1e-3);
+        if (u <= 0) continue;
+        float half_ = min(u, 1.2) * (0.16 + 0.26 * rand(cell * 7 + i)), away = (abs(frac(at) - 0.5) - half_) * 6.2831853 / many * far;
+        float3 c = lerp(float3(0.94, 0.56, 0.93), rand(cell * 5 + i) > 0.45 ? float3(0.61, 0.31, 0.88) : float3(0.98, 0.72, 0.97), saturate(u * 0.8 + (r - 0.6)));
+        sum = lerp(sum, float4(0.23, 0.04, 0.37, 1), saturate(0.5 - (away - 0.0016) / px) * 0.9);
+        sum = lerp(sum, float4(c, 1), saturate(0.5 - (away + 0.0006) / px));
+    }
+    return sum;
+}
+float seg(float2 p, float2 a, float2 b) { p -= a, b -= a; return length(p - b * saturate(dot(p, b) / dot(b, b))); }
+float box(float2 p, float2 h) { p = abs(p) - h; return length(max(p, 0)) + min(max(p.x, p.y), 0); }
+// A shape over what is there with a line around it. D: outside it, in radii. PX: a pixel.
+void lay(inout float4 under, float3 c, float d, float px, float3 edge, float rim, float a) {
+    float line_ = saturate(0.5 - (d - rim) / px) * a, full = saturate(0.5 - d / px) * a;
+    under = lerp(under, float4(edge, 1), line_);
+    under = lerp(under, float4(c, 1), full);
+}
+// The dial, Y up, the hand one long. There is no ring and no glass: a triangle and two squares, the hand, and the figures, which are pictures.
+// INK: how much of what is under it is somebody in ink, where its colours change places.
+float4 watch(float2 q, float px, float left, float ink) {
+    float4 o = 0;
+    if (length(q) > 1.5) return 0;
+    q = spin(q, stage.z);
+    float back = stage.x;
+    float2 v = spin(q, left * 0.10471976);
+    float3 body = lerp(lerp(float3(1, 0.93, 0.42), float3(0.97, 0.66, 0.11), saturate(q.y * 0.9)), float3(1, 0.955, 0.33), back);
+    float3 stick = lerp(lerp(float3(1, 0.96, 0.62), float3(0.99, 0.80, 0.10), saturate(v.y * 1.3 + 0.25)), float3(1, 0.955, 0.33), back);
+    float3 edge = lerp(float3(0.78, 0.20, 0.05), float3(0.10, 0.25, 0.05), back);
+    float rim = 0.0065;
+    // sixty: a triangle on its point
+    float2 t = q - float2(0, 1.067);
+    float tri = max(t.y - 0.05, dot(float2(abs(t.x), t.y), normalize(float2(0.10, -0.056))) - 0.0245);
+    lay(o, body, tri, px, edge, rim * back, 1);
+    // and a square at sixty and at five, one line inside the other
+    for (int i = 0; i < 2; i++) {
+        float d = box(spin(q, i * 0.5235988) - float2(0, 0.93), 0.041);
+        lay(o, body, d, px, edge, rim, 1);
+        lay(o, body, d + 0.0085, px, edge, 0.0045, 1);
+    }
+    // the way the hand has come: a thin bow from it to sixty with a swallow's tail for a head
+    float far = length(q), a = atan2(q.x, q.y), from = left * 0.10471976;
+    if (stage.w > 0) {
+        float thick = 0.0035 + 0.0045 * saturate((from - a) / 0.5), band = max(abs(far - 0.855) - thick, max(0.03 - a, a - from) * far);
+        float2 k = spin(q, -0.055) - float2(0, 0.850);  // x: on along the clock from the point
+        k.y += k.x * 0.10;
+        float head = max(max(-k.x, abs(k.y) - k.x * 0.36), k.x - 0.105 + abs(k.y) * 1.1);
+        lay(o, body, min(band, head), px, edge, rim * 0.8, stage.w);
+    }
+    // the hand: broad at the end that hangs over, a needle at the other
+    float wide = lerp(lerp(0.0245, 0.020, saturate(v.y)), 0.0245 * saturate(1.0 - v.y), back) , hand = max(abs(v.x) - wide, max(v.y - 1, -v.y - 0.255));
+    lay(o, stick, hand, px, edge, rim, 1);
+    if (back > 0) {
+        float tail = max(abs(v.x) - 0.0145, abs(v.y + 0.180) - 0.058);
+        lay(o, lerp(stick, lerp(float3(0.97, 0.68, 0.08), float3(0.12, 0.30, 0.07), smoothstep(-0.196, -0.200, v.y)), back), tail, px, edge, 0.004, back);
+    }
+    float hub = length(v);
+    lay(o, stick, hub - 0.048, px, edge, rim, 1);
+    lay(o, stick, abs(hub - 0.036) - 0.0005, px, edge, 0.004, 1);
+    o.rgb = lerp(o.rgb, 1, beat.y * 0.25 * (1 - ink));
+    float3 other = lerp(float3(0.85, 0.93, 0.25), float3(0.07, 0.22, 0.05), saturate(dot(o.rgb, kLuma) * 1.7 - 0.35));
+    o.rgb = lerp(o.rgb, other, ink * back);
+    return o;
+}
+// The world while the watch turns.
+float3 manga(float3 seen, float2 uv, float2 q, float ahead, float body) {
+    // the brighter it is the less it is lifted: lamps stay lamps
+    float lit = dot(seen, kLuma), up = lerp(gain, 1, smoothstep(0, 0.6, lit * gain)), l = pow(saturate(lit * up + 0.035 * (gain - 1)), 0.82);
+    seen *= up;
+    float edge = outline(uv, ahead), back = stage.x;
+    float2 wide = float2(size.x / size.y, 1), tile = frac(spin(uv * wide * 150, 0.62)) - 0.5;
+    float dots = 1 - smoothstep(-0.10, 0.10, length(tile) - 0.46 * smoothstep(0.42, 0.10, l));
+    float3 tone = 0;
+    if (back < 1) {
+        // the page it is named on
+        float dark = clouds(uv * wide * 3.2) - 0.5;
+        float3 blue = lerp(kNight, float3(0.060, 0.085, 0.42), smoothstep(0, 0.42, l + dark * 0.16));
+        blue = lerp(blue, float3(0.27, 0.36, 0.80), smoothstep(0.36, 0.74, l + dark * 0.10));
+        blue = lerp(blue, float3(0.84, 0.89, 1), smoothstep(0.72, 1.02, l));
+        blue = lerp(blue, seen * float3(0.55, 0.65, 1.15), 0.16);
+        blue = lerp(blue, blue * 0.60, dots * 0.5);
+        blue = lerp(blue, float3(0.008, 0.008, 0.045), edge * 0.9);
+        // and people as they are, printed: a little harder, dots where it is dark
+        float3 own = lerp(seen, seen * seen * (3 - 2 * seen), 0.55);
+        own = lerp(own, own * 0.72, dots * 0.45);
+        own = lerp(own, own * 0.25, pen(uv, size.y / 1080 * 1.6).x * 0.55);
+        tone = lerp(blue, own, body);
+    }
+    if (back > 0) {
+        float far = length(q);
+        float3 base = lerp(float3(0.955, 0.50, 0.775), float3(0.90, 0.33, 0.60), smoothstep(0.05, 0.40, far));
+        base = lerp(base, float3(0.85, 0.275, 0.26), smoothstep(0.28, 0.82, far));
+        float brush = clouds(float2(uv.x * wide.x * 9 + uv.y * 4, uv.y * 26));
+        base *= 1 - 0.13 * smoothstep(0.52, 0.60, brush) * smoothstep(0.15, 0.7, far);
+        float3 red = lerp(float3(0.27, 0.035, 0.13), base, smoothstep(0.02, 0.36, l));
+        red = lerp(red, lerp(base, float3(1, 0.86, 0.94), 0.8), smoothstep(0.66, 1.0, l));
+        red = lerp(red, red * float3(0.70, 0.52, 0.62), dots * 0.55);
+        float drawn = max(edge, pen(uv, size.y / 1080 * 1.8).x * 0.55 * (1 - smoothstep(12, 60, ahead)));
+        red = lerp(red, float3(0.20, 0.015, 0.10), drawn * 0.85);
+        if (body > 0.01) {
+            // ink: what was drawn dark on them is light now, and the brightest parts shine through
+            float2 lines = pen(uv, size.y / 1080 * clamp(5 / max(ahead, 1), 1.1, 2.2));
+            float3 ink = kInk + float3(0.09, 0.02, 0.14) * l;
+            float3 violet = lerp(float3(0.66, 0.24, 0.80), float3(0.94, 0.74, 0.98), saturate(l * 1.4 - 0.1));
+            ink = lerp(ink, violet, saturate(lines.x * 0.95 + lines.y * 0.35));
+            ink = lerp(ink, float3(0.95, 0.80, 0.98), smoothstep(0.62, 0.86, l + (dots - 0.5) * 0.08) * 0.85);
+            red = lerp(red, ink, body);
+        }
+        tone = lerp(tone, red, back);
+    }
+    return tone;
+}
+)"
+R"(
+float4 ps(Corner corner) : SV_Target {
+    float4 at = corner.at;
+    gain = corner.gain;
     float4 c = scene.Load(int3(at.xy, 0));
+    bool ringo = turn.x > 0;
     float2 uv = at.xy / size.xy, wide = float2(size.x / size.y, 1), mid = uv - 0.5;
     // The change spreads from the player over the ground and the walls, the sky last.
     float z = depth.Load(int3(uv * mask.xy, 0)), ahead = min(mask.z / max(z, 1e-6), 400);
@@ -157,7 +345,7 @@ float4 ps(float4 at : SV_Position) : SV_Target {
     float front = in_ * (1 - in_) * 4 * (1 - mask.w);
     // Behind the people: the picture bends where the front passes, and its colours part a little near the edges.
     float2 from = me.z > 0.1 ? uv - (float2(me.x, -me.y) * size.w / me.z / wide + 0.5) : mid;
-    float2 bend = uv - from * front * 0.05, part = mid * dot(mid, mid) * 0.007 * in_;
+    float2 bend = uv - from * front * 0.05, part = mid * dot(mid, mid) * (ringo ? 0.012 + beat.y * 0.020 : 0.007) * in_;
     float3 seen = float3(scene.SampleLevel(smooth, bend + part, 0).r, scene.SampleLevel(smooth, bend, 0).g, scene.SampleLevel(smooth, bend - part, 0).b);
     // Graded, not painted over: as bright as it was, some of its own colours left, lights nearly white.
     float lit = dot(seen, kLuma);
@@ -166,6 +354,20 @@ float4 ps(float4 at : SV_Position) : SV_Target {
     float3 graded = lerp(lit, seen, 0.45) * lerp(tint, 1, smoothstep(0.25, 0.9, lit)) + world.rgb * 0.012;
     graded *= 1 - dot(mid, mid) * 0.7;
     float3 behind = lerp(seen, graded, world.a * in_) + world.rgb * front * 0.22;
+    float2 middle = uv * wide - float2(0.5 * wide.x, 0) - dial.xy;
+    float body = ringo ? people(uv * mask.xy) : 0;
+    if (ringo) {
+        float all = world.a * in_;
+        behind = lerp(seen, manga(seen, uv, middle, ahead, body), all);
+        behind *= 1 - dot(mid, mid) * lerp(0.55, 0.12, stage.x) * all;
+        behind = lerp(behind, float3(0.80, 0.86, 1), front * front * 0.6);
+        // the hit: two or three pictures in nothing but ink and white
+        float cut = smoothstep(0.30, 0.36, dot(seen, kLuma) * gain + spikes(middle, uv, 1.6).a * 0.35);
+        behind = lerp(behind, lerp(kNight, float3(0.88, 0.92, 1), body > 0.5 ? 1 - cut : cut), beat.z);
+        float4 rays = spikes(middle, uv, beat.x);
+        behind = lerp(behind, rays.rgb, rays.a * stage.x * all * saturate(beat.x * 3));
+        behind = lerp(behind, float3(1, 0.95, 0.99), turn.w * 0.6);
+    }
 
     // The holes of a fading copy show as dots: evened out over four of the game's texels each way.
     float3 even = 0;
@@ -177,7 +379,7 @@ float4 ps(float4 at : SV_Position) : SV_Target {
         int2 o = int2(i & 1, i >> 1);
         float2 w = lerp(1 - k, k, o);
         uint b = owners.Load(int3(clamp(int2(floor(p)) + o, 0, int2(mask.xy) - 1), 0));
-        float3 mine = b == 1 ? c.rgb + around.rgb * 0.10 : behind + around.rgb * 0.55;
+        float3 mine = b == 1 && !ringo ? c.rgb + around.rgb * 0.10 : behind + around.rgb * 0.55;
         if (b > 1) {
             // Made of light: a dim body that keeps its folds, and a bright edge.
             float4 mix = colourOf(b);
@@ -192,12 +394,21 @@ float4 ps(float4 at : SV_Position) : SV_Target {
     float grain = frac(52.9829189 * frac(dot(at.xy, float2(0.06711056, 0.00583715)))) - 0.5;  // hides the steps in the dark
     return float4(sum + grain / 255, c.a);
 }
+
+// The dial goes over everything, the Stand too.
+float4 over(float4 at : SV_Position) : SV_Target {
+    float2 uv = at.xy / size.xy, middle = float2((uv.x - 0.5) * size.x / size.y, uv.y) - dial.xy;
+    clip(1.7 * dial.z - length(middle));
+    float4 w = watch(float2(middle.x, -middle.y) / dial.z, 1.1 / (size.y * dial.z), turn.z, people(uv * mask.xy) * saturate(mask.w * 4));
+    return float4(w.rgb, saturate(w.a * dial.w));
+}
 )";
 
 // ---- The graphics card's side: on the thread that presents ----
 
 std::mutex g_sceneLock;
 Scene g_scene;
+stand::Told g_stand;  // with it
 HMODULE g_mod = nullptr;
 
 // Drawing at Present is too late: frame generation has by then made pictures between two real ones, which the shape of
@@ -209,6 +420,7 @@ BarrierFn g_barrier = nullptr;
 int g_barrierHook = 0;
 bool g_hookTried = false;
 std::atomic<bool> g_want{false};  // the effect shows
+std::atomic<ULONGLONG> g_drawnAt{0};
 struct Out { ID3D12Device* device = nullptr; ID3D12CommandQueue* queue = nullptr; int width = 0, height = 0; uint32_t format = 0; };
 Out g_out;  // what Present says of the picture that goes out; the queue and the device are held
 std::mutex g_depthLock;  // all of these
@@ -217,6 +429,8 @@ ULONGLONG g_depthSeen = 0;
 struct Picture { ID3D12Resource* texture = nullptr; bool fresh = false; };  // fresh: drawn by the game, not by us yet
 Picture g_pictures[4];  // the game's finished pictures, in turn; only compared, never read through
 int g_nextPicture = 0;
+// For the log, when a rewind showed nothing: how far it got.
+struct Met { std::atomic<int> pictures{0}, others{0}, format{0}, depths{0}, copies{0}, taken{0}, painted{0}, noDepth{0}, noQueue{0}, late{0}; } g_met;
 
 void STDMETHODCALLTYPE onBarrier(ID3D12GraphicsCommandList7* list, UINT count, const D3D12_BARRIER_GROUP* groups) {
     g_barrier(list, count, groups);
@@ -234,7 +448,12 @@ void STDMETHODCALLTYPE onBarrier(ID3D12GraphicsCommandList7* list, UINT count, c
             std::lock_guard<std::mutex> lock(g_depthLock);
             if (!g_out.width) continue;
             if (drawn) {
-                if (d.Width != static_cast<UINT64>(g_out.width) || d.Height != static_cast<UINT>(g_out.height) || d.Format != static_cast<DXGI_FORMAT>(g_out.format)) continue;
+                if (d.Width != static_cast<UINT64>(g_out.width) || d.Height != static_cast<UINT>(g_out.height)) continue;
+                if (d.Format != static_cast<DXGI_FORMAT>(g_out.format)) {
+                    g_met.others++, g_met.format = d.Format;
+                    continue;
+                }
+                g_met.pictures++;
                 Picture* mine = nullptr;
                 for (Picture& q : g_pictures) if (q.texture == b.pResource) mine = &q;
                 if (!mine) mine = &g_pictures[g_nextPicture++ % 4];
@@ -246,7 +465,7 @@ void STDMETHODCALLTYPE onBarrier(ID3D12GraphicsCommandList7* list, UINT count, c
             const ULONGLONG now = GetTickCount64();
             // A smaller one of the same shape (reflections) counts only once the big one is no longer used.
             if (g_depth && g_depth != b.pResource && d.Width < g_depth->GetDesc().Width && now - g_depthSeen < 500) continue;
-            g_depthSeen = now;
+            g_depthSeen = now, g_met.depths++;
             if (g_depth == b.pResource) continue;
             b.pResource->AddRef();
             if (g_depth) g_depth->Release();
@@ -272,17 +491,19 @@ void paint(ID3D12Resource* picture);
 void STDMETHODCALLTYPE onCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* to, ID3D12Resource* from) {
     if (g_want.load(std::memory_order_relaxed)) {
         bool now = false;
+        g_met.copies++;
         {
             std::lock_guard<std::mutex> lock(g_depthLock);
             for (Picture& q : g_pictures) if (q.texture == from && q.fresh) q.fresh = false, now = true;
         }
-        if (now) paint(from);  // whose own copy comes back here, no longer fresh
+        if (now) g_met.taken++, paint(from);  // whose own copy comes back here, no longer fresh
     }
     g_copyResource(list, to, from);
 }
 
 constexpr int kViews = 6;  // textures the shader reads
 constexpr DXGI_FORMAT kGlowFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;  // the copy: vs looks at it too
 constexpr int kRing = 8;  // pictures the card may be behind by
 constexpr UINT64 kSlot = (sizeof(Scene) + 255) & ~UINT64{255};
 struct Gpu {
@@ -317,7 +538,7 @@ bool compile(const char* entry, const char* target, ID3DBlob** out) {
     ID3DBlob* errors = nullptr;
     const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, nullptr, nullptr, nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, out, &errors);
     if (errors) {
-        if (FAILED(hr)) logLine((std::string("Rewind: the effect's shader: ") + static_cast<const char*>(errors->GetBufferPointer())).c_str());
+        if (FAILED(hr)) logLine((std::string("Mandom: the effect's shader: ") + static_cast<const char*>(errors->GetBufferPointer())).c_str());
         errors->Release();
     }
     return SUCCEEDED(hr);
@@ -328,13 +549,14 @@ struct Pipes {
     ID3D12Device* device = nullptr;  // held
     uint32_t format = 0;
     ID3D12RootSignature* root = nullptr;
-    ID3D12PipelineState *pipe = nullptr, *whoPipe = nullptr, *acrossPipe = nullptr, *downPipe = nullptr;
+    ID3D12PipelineState *pipe = nullptr, *whoPipe = nullptr, *acrossPipe = nullptr, *downPipe = nullptr, *overPipe = nullptr;
     bool ok = false;
 } g_pipes;
-std::thread g_making;
+std::thread& g_making = *new std::thread;  // never destroyed: a loader that does not call uninstall() would end the game on the way out
 void dropPipes() {
     if (g_making.joinable()) g_making.join();
-    drop(g_pipes.pipe), drop(g_pipes.whoPipe), drop(g_pipes.acrossPipe), drop(g_pipes.downPipe), drop(g_pipes.root), drop(g_pipes.device);
+    stand::drop();
+    drop(g_pipes.pipe), drop(g_pipes.whoPipe), drop(g_pipes.acrossPipe), drop(g_pipes.downPipe), drop(g_pipes.overPipe), drop(g_pipes.root), drop(g_pipes.device);
     g_pipes = {};
 }
 void makePipes() {
@@ -347,11 +569,11 @@ void makePipes() {
     sampler.MaxLOD = D3D12_FLOAT32_MAX, sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     const D3D12_ROOT_SIGNATURE_DESC rd{2, params, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     const auto serialize = reinterpret_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(GetProcAddress(GetModuleHandleW(L"d3d12.dll"), "D3D12SerializeRootSignature"));
-    ID3DBlob *sig = nullptr, *vs = nullptr, *ps = nullptr, *who = nullptr, *across = nullptr, *down = nullptr;
+    ID3DBlob *sig = nullptr, *vs = nullptr, *ps = nullptr, *who = nullptr, *across = nullptr, *down = nullptr, *over = nullptr;
     bool ok = serialize && SUCCEEDED(serialize(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, nullptr)) &&
               SUCCEEDED(device->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_pipes.root))) &&
               compile("vs", "vs_5_0", &vs) && compile("ps", "ps_5_0", &ps) && compile("who", "ps_5_0", &who) &&
-              compile("across", "ps_5_0", &across) && compile("down", "ps_5_0", &down);
+              compile("across", "ps_5_0", &across) && compile("down", "ps_5_0", &down) && compile("over", "ps_5_0", &over);
     if (ok) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = g_pipes.root;
@@ -368,8 +590,12 @@ void makePipes() {
         ok = ok && SUCCEEDED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&g_pipes.acrossPipe)));
         d.PS = {down->GetBufferPointer(), down->GetBufferSize()};
         ok = ok && SUCCEEDED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&g_pipes.downPipe)));
+        d.PS = {over->GetBufferPointer(), over->GetBufferSize()}, d.RTVFormats[0] = static_cast<DXGI_FORMAT>(g_pipes.format);
+        d.BlendState.RenderTarget[0] = {TRUE, FALSE, D3D12_BLEND_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD, D3D12_BLEND_ZERO, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+        ok = ok && SUCCEEDED(device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&g_pipes.overPipe)));
     }
-    drop(sig), drop(vs), drop(ps), drop(who), drop(across), drop(down);
+    drop(sig), drop(vs), drop(ps), drop(who), drop(across), drop(down), drop(over);
+    if (ok && !stand::make(device, static_cast<DXGI_FORMAT>(g_pipes.format))) logLine("Mandom: nothing to draw mandom with, only the dial is shown");
     g_pipes.ok = ok;
 }
 
@@ -389,7 +615,7 @@ bool build(const Out& p, UINT maskWidth, UINT maskHeight) {
     ok = ok && SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_gpu.heap))) && SUCCEEDED(device->CreateDescriptorHeap(&td, IID_PPV_ARGS(&g_gpu.targets)));
     D3D12_HEAP_PROPERTIES card{D3D12_HEAP_TYPE_DEFAULT}, up{D3D12_HEAP_TYPE_UPLOAD};
     D3D12_RESOURCE_DESC picture = D3D12_RESOURCE_DESC{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, static_cast<UINT64>(p.width), static_cast<UINT>(p.height), 1, 1, static_cast<DXGI_FORMAT>(p.format), {1, 0}};
-    ok = ok && SUCCEEDED(device->CreateCommittedResource(&card, D3D12_HEAP_FLAG_NONE, &picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&g_gpu.copy)));
+    ok = ok && SUCCEEDED(device->CreateCommittedResource(&card, D3D12_HEAP_FLAG_NONE, &picture, kRead, nullptr, IID_PPV_ARGS(&g_gpu.copy)));
     const D3D12_RESOURCE_DESC owners{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, maskWidth, maskHeight, 1, 1, DXGI_FORMAT_R8_UINT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
     ok = ok && SUCCEEDED(device->CreateCommittedResource(&card, D3D12_HEAP_FLAG_NONE, &owners, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&g_gpu.owners)));
     D3D12_RESOURCE_DESC half = owners;
@@ -409,7 +635,7 @@ bool build(const Out& p, UINT maskWidth, UINT maskHeight) {
     for (auto*& r : g_gpu.room) ok = ok && SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&r)));
     ok = ok && SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_gpu.room[0], nullptr, IID_PPV_ARGS(&g_gpu.list))) && SUCCEEDED(g_gpu.list->Close());
     char line[160];
-    snprintf(line, sizeof(line), "Rewind: the effect's drawing is %s in %llu ms (%dx%d, format %u, people at %ux%u)", ok ? "ready" : "OFF", GetTickCount64() - began, p.width, p.height, p.format, maskWidth, maskHeight);
+    snprintf(line, sizeof(line), "Mandom: the effect's drawing is %s in %llu ms (%dx%d, format %u, people at %ux%u)", ok ? "ready" : "OFF", GetTickCount64() - began, p.width, p.height, p.format, maskWidth, maskHeight);
     logLine(line);
     return ok;
 }
@@ -417,17 +643,20 @@ bool build(const Out& p, UINT maskWidth, UINT maskHeight) {
 // On the thread that presents, just before VODKA copies PICTURE out.
 void paint(ID3D12Resource* picture) {
     std::lock_guard<std::mutex> painting(g_paintLock);
-    Scene scene;
+    static Scene scene;
+    static stand::Told told;
     {
         std::lock_guard<std::mutex> lock(g_sceneLock);
         if (g_scene.count <= 0) return;
         scene = g_scene;
+        told = g_stand;
     }
     ID3D12Resource* depth;
     Out out;
     {
         std::lock_guard<std::mutex> lock(g_depthLock);
-        if (!g_depth || !t_queue) return;
+        if (!g_depth) return void(g_met.noDepth++);
+        if (!t_queue) return void(g_met.noQueue++);
         depth = g_depth, depth->AddRef();
         out = g_out, out.queue = t_queue;
     }
@@ -439,7 +668,7 @@ void paint(ID3D12Resource* picture) {
     }
     if (g_gpu.failed) return void(depth->Release());
     const int slot = g_gpu.slot % kRing;
-    if (g_gpu.fence->GetCompletedValue() < g_gpu.done[slot]) return void(depth->Release());  // the card is that late: this picture goes without
+    if (g_gpu.fence->GetCompletedValue() < g_gpu.done[slot]) return g_met.late++, void(depth->Release());  // the card is that late: this picture goes without
     g_gpu.slot++;
     auto* list = g_gpu.list;
     if (FAILED(g_gpu.room[slot]->Reset()) || FAILED(list->Reset(g_gpu.room[slot], nullptr))) return void(depth->Release());
@@ -482,15 +711,18 @@ void paint(ID3D12Resource* picture) {
     const SIZE_T target = g_gpu.targets->GetCPUDescriptorHandleForHeapStart().ptr, next = g_gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), last = target + next * 3;
     g_gpu.device->CreateRenderTargetView(picture, nullptr, {last});
     turn(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    turn(g_gpu.copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    turn(g_gpu.copy, kRead, D3D12_RESOURCE_STATE_COPY_DEST);
     list->CopyResource(g_gpu.copy, picture);
-    turn(g_gpu.copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    turn(g_gpu.copy, D3D12_RESOURCE_STATE_COPY_DEST, kRead);
     turn(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    list->SetDescriptorHeaps(1, &g_gpu.heap);
-    list->SetGraphicsRootSignature(g_pipes.root);
-    list->SetGraphicsRootConstantBufferView(0, g_gpu.told->GetGPUVirtualAddress() + at);
-    list->SetGraphicsRootDescriptorTable(1, {g_gpu.heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64{step} * kViews * slot});
-    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const auto bind = [&] {
+        list->SetDescriptorHeaps(1, &g_gpu.heap);
+        list->SetGraphicsRootSignature(g_pipes.root);
+        list->SetGraphicsRootConstantBufferView(0, g_gpu.told->GetGPUVirtualAddress() + at);
+        list->SetGraphicsRootDescriptorTable(1, {g_gpu.heap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64{step} * kViews * slot});
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    };
+    bind();
     const auto fill = [&](ID3D12Resource* r, ID3D12PipelineState* pipe, SIZE_T to) {
         const D3D12_RESOURCE_DESC d = r->GetDesc();
         turn(r, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -501,14 +733,27 @@ void paint(ID3D12Resource* picture) {
     fill(g_gpu.halfGlow, g_pipes.acrossPipe, target + next);
     fill(g_gpu.glow, g_pipes.downPipe, target + next * 2);
     draw(g_pipes.pipe, last, scene.width, scene.height);
+    stand::draw(list, {last}, depth, p->width, p->height, scene.nearest, told, slot);
+    if (scene.turn[0] > 0 && scene.dial[3] > 0) bind(), draw(g_pipes.overPipe, last, scene.width, scene.height);
+    g_drawnAt = GetTickCount64(), g_met.painted++;
     turn(picture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
-    if (FAILED(list->Close())) return void((g_gpu.failed = true, logLine("Rewind: the effect's drawing is OFF, its commands were refused")));
+    if (FAILED(list->Close())) return void((g_gpu.failed = true, logLine("Mandom: the effect's drawing is OFF, its commands were refused")));
     ID3D12CommandList* lists[] = {list};
     out.queue->ExecuteCommandLists(1, lists);
     out.queue->Signal(g_gpu.fence, g_gpu.done[slot] = ++g_gpu.sent);
 }
 
-void watchBarriers(ID3D12GraphicsCommandList* list) {
+// The loader's hook, or our own: VISE's takes nothing outside the game's exe, and these are in D3D12Core.dll.
+bool g_ownHooks = false;
+int hookAt(void* target, void* detour, void** original) {
+    const int id = hookInstall(g_mod, target, detour, original, nullptr, 0);
+    if (id > 0) return id;
+    if (!wayin::hook(target, detour, original)) return 0;
+    g_ownHooks = true;
+    return -1;
+}
+
+void watchBarriers(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue) {
     if (g_hookTried) return;
     g_hookTried = true;
     {
@@ -521,13 +766,15 @@ void watchBarriers(ID3D12GraphicsCommandList* list) {
     if (SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&list7)))) {
         constexpr int kCopyResource = 17, kBarrier = 80;  // places in ID3D12GraphicsCommandList7's table of functions
         constexpr int kSignal = 14;  // in ID3D12CommandQueue's
-        g_signalHook = hookInstall(g_mod, (*reinterpret_cast<void***>(g_out.queue))[kSignal], reinterpret_cast<void*>(&onSignal), reinterpret_cast<void**>(&g_signal), nullptr, 0);
+        g_signalHook = hookAt((*reinterpret_cast<void***>(queue))[kSignal], reinterpret_cast<void*>(&onSignal), reinterpret_cast<void**>(&g_signal));
         void** table = *reinterpret_cast<void***>(list7);
-        g_copyHook = hookInstall(g_mod, table[kCopyResource], reinterpret_cast<void*>(&onCopy), reinterpret_cast<void**>(&g_copyResource), nullptr, 0);
-        g_barrierHook = hookInstall(g_mod, table[kBarrier], reinterpret_cast<void*>(&onBarrier), reinterpret_cast<void**>(&g_barrier), nullptr, 0);
+        g_copyHook = hookAt(table[kCopyResource], reinterpret_cast<void*>(&onCopy), reinterpret_cast<void**>(&g_copyResource));
+        g_barrierHook = hookAt(table[kBarrier], reinterpret_cast<void*>(&onBarrier), reinterpret_cast<void**>(&g_barrier));
+        if (g_ownHooks && !wayin::enable()) g_barrierHook = 0;
         list7->Release();
     }
-    if (!g_barrierHook || !g_copyHook || !g_signalHook) logLine("Rewind: the effect is OFF, no way to the game's picture");
+    if (!g_barrierHook || !g_copyHook || !g_signalHook) logLine("Mandom: the effect is OFF, no way to the game's picture");
+    else if (g_ownHooks) logLine("Mandom: the effect is on, through hooks of its own");
 }
 
 // Draws nothing: says where the picture goes.
@@ -542,7 +789,47 @@ void onPresent(const VhPresent* p, void*) {
         }
         g_out = {device, queue, p->width, p->height, p->format};
     }
-    watchBarriers(static_cast<ID3D12GraphicsCommandList*>(p->commandList));
+    watchBarriers(static_cast<ID3D12GraphicsCommandList*>(p->commandList), static_cast<ID3D12CommandQueue*>(p->queue));
+}
+
+// The same without the loader's help: one look at a Present now, and one as each rewind begins, the size may have changed.
+std::thread& g_finding = *new std::thread;
+std::atomic<bool> g_leaving{false}, g_found{false};
+bool onChain(IDXGISwapChain* chain) {
+    IDXGISwapChain1* chain1 = nullptr;
+    ID3D12Device* device = nullptr;
+    DXGI_SWAP_CHAIN_DESC1 d{};
+    bool ok = SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1))) && SUCCEEDED(chain1->GetDesc1(&d)) && d.Width >= 640 && d.Height >= 360 && SUCCEEDED(chain1->GetDevice(IID_PPV_ARGS(&device)));
+    if (ok) {
+        std::lock_guard<std::mutex> lock(g_depthLock);
+        std::swap(g_out.device, device);  // the old one goes below
+        g_out.width = static_cast<int>(d.Width), g_out.height = static_cast<int>(d.Height), g_out.format = d.Format;
+        g_found = true;
+    }
+    drop(device), drop(chain1);
+    return ok;
+}
+void findOut() {
+    // Not at once: VISE puts its overlay in two seconds after the first tick.
+    for (int i = 0; i < 50; i++) if (Sleep(100), g_leaving) return;
+    if (!wayin::find() || !wayin::peek(onChain)) return logLine("Mandom: the effect's drawing is OFF, no way into the frame");
+    while (!g_found) if (Sleep(20), g_leaving) return;
+    // On the game's own device, so that these are the functions its lists use.
+    ID3D12Device* device;
+    {
+        std::lock_guard<std::mutex> lock(g_depthLock);
+        device = g_out.device, device->AddRef();
+    }
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* room = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    const D3D12_COMMAND_QUEUE_DESC q{D3D12_COMMAND_LIST_TYPE_DIRECT};
+    if (SUCCEEDED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue))) && SUCCEEDED(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&room))) &&
+        SUCCEEDED(device->CreateCommandList(0, q.Type, room, nullptr, IID_PPV_ARGS(&list)))) {
+        watchBarriers(list, queue);
+        list->Close();
+    } else logLine("Mandom: the effect's drawing is OFF, no list of its own");
+    drop(list), drop(room), drop(queue), drop(device);
 }
 
 // ---- The copies: on the script thread ----
@@ -557,6 +844,9 @@ struct Copy {
 };
 std::wstring g_file;
 Settings g_set;
+mandom::Look g_look;
+bool g_wearing = false;
+struct { float x = 0, y = 0.46f; bool set = false; } g_dial;  // from the middle of the top edge, in heights of the screen
 Copy g_copies[kMostCopies];
 Copy g_cars[kMostCars];
 Entity g_carOf;  // the car they are copies of
@@ -566,12 +856,20 @@ float g_world = 0;  // how far the world's colour has come in
 bool g_running, g_placed, g_carPlaced;
 
 // The bones that tell one person from another, from, to, and how thick there (metres). Read in game: the two heroes' own skeleton.
-struct Limb { uint16_t a, b; float ra, rb; };
+// By name: what somebody wears brings bones of its own, and moves all the numbers after it.
+enum { kHips, kBelly, kNape, kHead, kArmL, kElbowL, kHandL, kFingerL, kArmR, kElbowR, kHandR, kFingerR, kLegL, kKneeL, kFootL, kLegR, kKneeR, kFootR, kTold, kCrown = kTold, kJoints };
+constexpr int kTags[kTold] = {
+    poses::tagOf("SKEL_PELVIS"), poses::tagOf("SKEL_SPINE5"), poses::tagOf("SKEL_SPINE6"), poses::tagOf("SKEL_HEAD"),
+    poses::tagOf("SKEL_L_UPPERARM"), poses::tagOf("SKEL_L_FOREARM"), poses::tagOf("SKEL_L_HAND"), poses::tagOf("SKEL_L_FINGER21"),
+    poses::tagOf("SKEL_R_UPPERARM"), poses::tagOf("SKEL_R_FOREARM"), poses::tagOf("SKEL_R_HAND"), poses::tagOf("SKEL_R_FINGER21"),
+    poses::tagOf("SKEL_L_THIGH"), poses::tagOf("SKEL_L_CALF"), poses::tagOf("SKEL_L_FOOT"),
+    poses::tagOf("SKEL_R_THIGH"), poses::tagOf("SKEL_R_CALF"), poses::tagOf("SKEL_R_FOOT")};
+struct Limb { int a, b; float ra, rb; };
 constexpr Limb kLimbs[kCapsules] = {
-    {1, 112, 0.152f, 0.138f}, {112, 113, 0.132f, 0.062f}, {113, 224, 0.055f, 0.085f}, {224, 250, 0.085f, 0.092f}, {115, 340, 0.048f, 0.048f},
-    {115, 116, 0.042f, 0.036f}, {116, 117, 0.035f, 0.029f}, {117, 153, 0.030f, 0.035f},
-    {340, 341, 0.042f, 0.036f}, {341, 342, 0.035f, 0.029f}, {342, 357, 0.030f, 0.035f},
-    {2, 3, 0.105f, 0.080f}, {3, 4, 0.075f, 0.070f}, {38, 39, 0.105f, 0.080f}, {39, 40, 0.075f, 0.070f}};
+    {kHips, kBelly, 0.152f, 0.138f}, {kBelly, kNape, 0.132f, 0.062f}, {kNape, kHead, 0.055f, 0.085f}, {kHead, kCrown, 0.085f, 0.092f}, {kArmL, kArmR, 0.048f, 0.048f},
+    {kArmL, kElbowL, 0.042f, 0.036f}, {kElbowL, kHandL, 0.035f, 0.029f}, {kHandL, kFingerL, 0.030f, 0.035f},
+    {kArmR, kElbowR, 0.042f, 0.036f}, {kElbowR, kHandR, 0.035f, 0.029f}, {kHandR, kFingerR, 0.030f, 0.035f},
+    {kLegL, kKneeL, 0.105f, 0.080f}, {kKneeL, kFootL, 0.075f, 0.070f}, {kLegR, kKneeR, 0.105f, 0.080f}, {kKneeR, kFootR, 0.075f, 0.070f}};
 
 // The camera. The game's own native for this is a few centimetres off the picture.
 struct View {
@@ -597,11 +895,29 @@ View viewNow() {
             0.5f / std::tan(lens.fov * 3.14159265f / 360)};
 }
 
+// THEN: held in a pose, of which the game knows nothing: asked, it says where its own animation has the bones.
 // Where the game itself has the bones: it draws a hero a little smaller than the recorded skeleton.
-void bones(Ped ped, const View& view, Body& out) {
+void bones(Ped ped, const View& view, Body& out, const State* then = nullptr) {
+    uint16_t ids[kTold];
+    for (int i = 0; i < kTold; i++) ids[i] = static_cast<uint16_t>(std::max(PED::GET_PED_BONE_INDEX(ped, kTags[i]), 0));
+    Vector3 held[kJoints];
+    if (then && then->pose && poses::bonesAt(*then->pose, ids, kTold, held)) {
+        const Quat q = turnOf(then->rot), undo{-q.x, -q.y, -q.z, q.w};
+        for (int i = 0; i < kTold; i++) {
+            Vector3& p = held[i];
+            const Quat v = q * Quat{p.x, p.y, p.z, 0} * undo;
+            p = {then->pos.x + v.x, then->pos.y + v.y, then->pos.z + v.z};
+        }
+    } else {
+        for (int i = 0; i < kTold; i++) held[i] = ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE(ped, ids[i]);
+    }
+    // The top of the head, on from the neck.
+    const Vector3 &nape = held[kNape], &head = held[kHead], &hips = held[kHips];
+    const Vector3 on{(head.x - nape.x) * 2 + nape.x - hips.x, (head.y - nape.y) * 2 + nape.y - hips.y, (head.z - nape.z) * 2 + nape.z - hips.z};
+    const float more = 0.10f / std::max(std::sqrt(on.x * on.x + on.y * on.y + on.z * on.z), 0.01f);
+    held[kCrown] = {head.x + on.x * more, head.y + on.y * more, head.z + on.z * more};
     float box[4] = {1e6f, 1e6f, -1e6f, -1e6f};
-    const auto find = [&](uint16_t id, float thick, float* to) {
-        const Vector3 at = ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE(ped, id);
+    const auto find = [&](const Vector3& at, float thick, float* to) {
         const float x = at.x - view.eye.x, y = at.y - view.eye.y, z = at.z - view.eye.z;
         const auto along = [&](const Vector3& a) { return x * a.x + y * a.y + z * a.z; };
         to[0] = along(view.right), to[1] = along(view.up), to[2] = along(view.ahead);
@@ -619,7 +935,8 @@ void bones(Ped ped, const View& view, Body& out) {
     };
     for (int i = 0; i < kCapsules; i++) {
         Capsule& c = out.caps[i];
-        find(kLimbs[i].a, c.ra = kLimbs[i].ra, c.a), find(kLimbs[i].b, c.rb = kLimbs[i].rb, c.b);
+        find(held[kLimbs[i].a], c.ra = kLimbs[i].ra, c.a);
+        find(held[kLimbs[i].b], c.rb = kLimbs[i].rb, c.b);
     }
     memcpy(out.box, box, sizeof(box));
 }
@@ -713,7 +1030,7 @@ void keepCars(Ped me, double t) {
         const Vector3 at = ENTITY::GET_ENTITY_COORDS(car, TRUE);
         Vehicle made{};
         if (!spawnVehicle(vh::invoke<uint64_t>(0x6DEF2C9A2589560Cull, car), Vector3{at.x, at.y, at.z - 40}, 0, &made) || !made.valid()) {
-            logLine("Rewind: the effect could not make a copy of the car");
+            logLine("Mandom: the effect could not make a copy of the car");
             again = t + 10;
             return;
         }
@@ -763,7 +1080,7 @@ void keepCopies() {
                 PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS(made, TRUE);
             }
             if (!ok) {
-                logLine("Rewind: the effect could not make a copy of the player");
+                logLine("Mandom: the effect could not make a copy of the player");
                 again = t + 10;
                 break;
             }
@@ -774,8 +1091,33 @@ void keepCopies() {
 
 }  // namespace
 
+// The name of a key as in "PageDown", "F7" or "K". 0: none, ~0: no such key
+static unsigned long keyOf(std::string name) {
+    std::string t;
+    for (const char c : name) if (!isspace(static_cast<unsigned char>(c))) t += static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (t == "none" || t == "off") return 0;
+    if (t.size() == 1 && isalnum(static_cast<unsigned char>(t[0]))) return static_cast<unsigned long>(toupper(static_cast<unsigned char>(t[0])));
+    if (t.size() > 1 && t.size() < 4 && t[0] == 'f') {
+        const int n = atoi(t.c_str() + 1);
+        if (n >= 1 && n <= 24) return VK_F1 + n - 1;
+    }
+    static const std::pair<const char*, unsigned long> all[] = {
+        {"pagedown", VK_NEXT}, {"pageup", VK_PRIOR}, {"home", VK_HOME}, {"end", VK_END}, {"insert", VK_INSERT}, {"delete", VK_DELETE},
+        {"backspace", VK_BACK}, {"capslock", VK_CAPITAL}, {"tab", VK_TAB}, {"space", VK_SPACE}, {"enter", VK_RETURN},
+        {"up", VK_UP}, {"down", VK_DOWN}, {"left", VK_LEFT}, {"right", VK_RIGHT}};
+    for (const auto& [n, vk] : all) if (t == n) return vk;
+    if (t.size() == 7 && !t.compare(0, 6, "numpad") && isdigit(static_cast<unsigned char>(t[6]))) return VK_NUMPAD0 + t[6] - '0';
+    return ~0ul;
+}
+
+static void mandomLook(Settings& s) {
+    s.mandom = s.tap = true;
+    s.world = 0xD9483F, s.from = 0xF08AE0, s.middle = 0x9B4FD8, s.to = 0x3A0F5A, s.worldStrength = 1, s.copies = 0, s.life = 1.3f, s.spacing = 0.6f;
+}
+
 Settings parse(const std::string& text) {
     Settings s;
+    mandomLook(s);
     std::istringstream lines(text);
     for (std::string line; std::getline(lines, line);) {
         line = line.substr(0, line.find('#'));
@@ -796,41 +1138,104 @@ Settings parse(const std::string& text) {
             const float v = strtof(value.c_str(), &end);
             if (end != value.c_str() && std::isfinite(v)) to = std::clamp(v, least, most);
         };
-        if (key == "effect" || key == "effet") s.kind = (value == "none" || value == "aucun") ? Kind::None : (value == "basic" || value == "basique") ? Kind::Basic : Kind::Sandevistan;
+        if (key == "effect") s.kind = (value == "none") ? Kind::None : (value == "basic") ? Kind::Basic : Kind::Sandevistan;
         else if (key == "style") {
             s.rainbow = value == "rgb";
-            if (value == "red" || value == "rouge") s.world = 0xFF2020, s.from = 0xFFD020, s.middle = 0xFF7010, s.to = 0xFF1030;
-        } else if (key == "background" || key == "fond") colour(s.world);
-        else if (key == "copy_start" || key == "copie_debut") colour(s.from);
-        else if (key == "copy_middle" || key == "copie_milieu") colour(s.middle);
-        else if (key == "copy_end" || key == "copie_fin") colour(s.to);
-        else if (key == "background_strength" || key == "force_fond") { float v = s.worldStrength * 100; number(0, 100, v), s.worldStrength = v / 100; }
-        else if (key == "copies" || key == "nombre_copies") { float v = static_cast<float>(s.copies); number(0, kMostCopies, v), s.copies = static_cast<int>(v); }
-        else if (key == "spacing" || key == "ecart") number(0.1f, 5, s.spacing);
-        else if (key == "duration" || key == "duree") number(0.2f, 10, s.life);
+            const Settings plain;
+            s.mandom = s.tap = false;
+            s.world = plain.world, s.from = plain.from, s.middle = plain.middle, s.to = plain.to;
+            s.worldStrength = plain.worldStrength, s.copies = plain.copies, s.life = plain.life, s.spacing = plain.spacing;
+            if (value == "mandom") mandomLook(s);
+            if (value == "red") s.world = 0xFF2020, s.from = 0xFFD020, s.middle = 0xFF7010, s.to = 0xFF1030;
+        } else if (key == "background") colour(s.world);
+        else if (key == "copy_start") colour(s.from);
+        else if (key == "copy_middle") colour(s.middle);
+        else if (key == "copy_end") colour(s.to);
+        else if (key == "background_strength") { float v = s.worldStrength * 100; number(0, 100, v), s.worldStrength = v / 100; }
+        else if (key == "copies") { float v = static_cast<float>(s.copies); number(0, kMostCopies, v), s.copies = static_cast<int>(v); }
+        else if (key == "spacing") number(0.1f, 5, s.spacing);
+        else if (key == "duration") number(0.2f, 10, s.life);
+        else if (key == "mode") s.tap = value == "tap";
+        else if (key == "seconds") number(1, 15, s.seconds);
+        else if (key == "freeze") number(0, 2, s.freeze);
+        else if (key == "speed") number(0.5f, 3, s.speed);
+        else if (key == "sound") { float v = s.sound * 100; number(0, 100, v), s.sound = v / 100; }
+        else if (key == "words") s.words = value != "off";
+        else if (key == "watch") s.dial = value != "off";
+        else if (key == "voice") s.voice = value != "off";
+        else if (key == "captions") s.captions = value == "off" ? 2 : value == "japanese" ? 1 : 0;
+        else if (key == "stand") s.stand = value != "off";
+        else if (key == "gesture") s.gesture = value != "off";
+        else if (key == "memory") s.memory = value != "off";
+        else if (key == "needs_watch") s.item = value != "off";
+        else if (key == "wait") number(0, 60, s.wait);
+        else if (key == "shot") s.shot = value != "off";
+        else if (key == "rumble") s.rumble = value != "off";
+        else if (key == "press") number(0, 3, s.press);
+        else if (key == "pad") {
+            const uint32_t of = pad::buttons(value);
+            if (of == ~0u) s.wrong += "pad = " + value + "  ";
+            else s.pad = of;
+        } else if (key == "key") {
+            const unsigned long vk = keyOf(value);
+            if (vk == ~0ul) s.wrong += "key = " + value + "  ";
+            else s.key = vk;
+        }
     }
     return s;
 }
 
-static void load() {
-    std::ifstream in(g_file);
-    if (!in) {
-        g_set = Settings{};
-        std::ofstream(g_file) << "# Rewind visual effect. Save this file: changes take effect on the next rewind, no reload needed.\n"
-                                 "# French keys (effet, force_fond, nombre_copies, ecart, duree, fond, copie_*) are also accepted.\n"
-                                 "effect = sandevistan        # sandevistan, basic or none\n"
-                                 "style = edgerunners         # edgerunners, red or rgb (rainbow)\n"
-                                 "background_strength = 75    # 0 = normal world, 100 = solid tint\n"
-                                 "copies = 8                  # 0 to 16\n"
-                                 "spacing = 0.45              # metres between two copies\n"
-                                 "duration = 1.6              # seconds before a copy fades\n"
-                                 "# Custom colours (RRGGBB): remove the leading #.\n"
-                                 "#background = 00FF60\n#copy_start = 2090FF\n#copy_middle = 20E0E0\n#copy_end = 40FF80\n";
-        return;
+// What a new file says. Everything in it is what parse() starts from.
+const char* fresh() {
+    return
+        "# Mandom. Save this file and the game takes it over within two seconds.\n"
+        "\n"
+        "# Buttons\n"
+        "pad = L1 + R1               # one button, or two pressed together: L1 R1 L2 R2 L3 R3 Cross Circle Square Triangle\n"
+        "                            # Up Down Left Right (or LB RB LT RT LS RS A B X Y), none\n"
+        "press = 0.4                 # seconds they are held for\n"
+        "key = PageDown              # a letter, a number, F1 to F24, PageUp, Home, End, Insert, Delete, Numpad0 to Numpad9, none\n"
+        "\n"
+        "# The rewind\n"
+        "mode = tap                  # tap: one press goes all the way back. hold: only while held\n"
+        "seconds = 6                 # 1 to 15. only 6, no more, no less\n"
+        "wait = 6                    # seconds before it can be turned again. 0: none\n"
+        "freeze = 0.6                # seconds everything stands still before it goes back\n"
+        "speed = 1.5                 # seconds of the past for each second, 0.5 to 3\n"
+        "needs_watch = on            # works only with Ringo's Watch on, from Jason's wardrobe. off: always\n"
+        "memory = on                 # people and police remember the seconds that never were. off: all forgotten, stars too\n"
+        "shot = on                   # a bullet that hits the wristwatch turns it. not with mode = hold\n"
+        "\n"
+        "# Sound and words\n"
+        "sound = 70                  # 0 to 100\n"
+        "voice = on                  # what Ringo says, in japanese\n"
+        "captions = english          # what he says, written below: english, japanese or off\n"
+        "words = on                  # what is written on the screen, and the longer first stop it needs\n"
+        "rumble = on\n"
+        "\n"
+        "# Picture\n"
+        "effect = sandevistan        # sandevistan: the drawn world. basic: a blue tint, for a slow computer. none\n"
+        "watch = on                  # the big dial\n"
+        "stand = on                  # mandom itself, on the right shoulder\n"
+        "gesture = on                # the left hand goes to the watch\n"
+        "background_strength = 100   # 0: normal world, 100: all drawn\n";
+}
+
+void reload() {
+    WIN32_FILE_ATTRIBUTE_DATA about{};
+    const bool there = GetFileAttributesExW(g_file.c_str(), GetFileExInfoStandard, &about) != 0;
+    static FILETIME read{};
+    if (there && !CompareFileTime(&read, &about.ftLastWriteTime)) return;
+    if (!there) {
+        std::ofstream(g_file) << fresh();
+        GetFileAttributesExW(g_file.c_str(), GetFileExInfoStandard, &about);
     }
+    read = about.ftLastWriteTime;
+    std::ifstream in(g_file);
     std::stringstream all;
     all << in.rdbuf();
-    g_set = parse(all.str());
+    g_set = parse(in ? all.str() : fresh());
+    if (!g_set.wrong.empty()) logLine(("Mandom: not understood in Mandom.ini: " + g_set.wrong).c_str());
 }
 
 void install(HMODULE module) {
@@ -838,10 +1243,10 @@ void install(HMODULE module) {
     wchar_t path[MAX_PATH] = {};
     GetModuleFileNameW(module, path, MAX_PATH);
     g_file = path;
-    g_file = g_file.substr(0, g_file.find_last_of(L"\\/") + 1) + L"Rewind-effet.txt";
-    load();
+    g_file = g_file.substr(0, g_file.find_last_of(L"\\/") + 1) + L"Mandom.ini";
+    reload();
     g_present = presentRegister(onPresent, nullptr);
-    if (!g_present) logLine("Rewind: the effect's drawing is OFF, no way into the frame");
+    if (!g_present) g_finding = std::thread(findOut);
 }
 
 void uninstall() {
@@ -852,9 +1257,14 @@ void uninstall() {
     if (g_present) presentUnregister(g_present);
     g_present = 0;
     g_want = false;
-    if (g_signalHook) hookRemove(g_signalHook), g_signalHook = 0;
-    if (g_copyHook) hookRemove(g_copyHook), g_copyHook = 0;
-    if (g_barrierHook) hookRemove(g_barrierHook), g_barrierHook = 0;
+    g_leaving = true;
+    if (g_finding.joinable()) g_finding.join();
+    wayin::stop();
+    for (int* id : {&g_signalHook, &g_copyHook, &g_barrierHook}) {
+        if (*id > 0) hookRemove(*id);
+        *id = 0;
+    }
+    if (g_ownHooks) wayin::unhook();
     {
         std::lock_guard<std::mutex> painting(g_paintLock);
         dropAll();
@@ -868,19 +1278,60 @@ void uninstall() {
 }
 
 void begin() {
-    load();
     g_running = true, g_placed = g_carPlaced = false;
+    for (auto* n : {&g_met.pictures, &g_met.others, &g_met.format, &g_met.depths, &g_met.copies, &g_met.taken, &g_met.painted, &g_met.noDepth, &g_met.noQueue, &g_met.late}) *n = 0;
+    if (g_found) wayin::peek(onChain);
 }
 void end() {
     g_running = false;
+    char met[260];
+    snprintf(met, sizeof(met), "Mandom: effect, drawn on %d pictures; %d of the game's seen, %d of another format (last %d), depth %d times, %d copies, %d of a picture, without depth %d, without queue %d, card late %d",
+             g_met.painted.load(), g_met.pictures.load(), g_met.others.load(), g_met.format.load(), g_met.depths.load(), g_met.copies.load(), g_met.taken.load(), g_met.noDepth.load(), g_met.noQueue.load(), g_met.late.load());
+    logLine(met);
     char line[260];
-    snprintf(line, sizeof(line), "Rewind: effect, %d car copies left behind, most drawn at once %d, own camera %d frames, the game's word of it off by up to %.2f m, %.3f rad, %.1f deg, near plane %.3f to %.3f m",
+    snprintf(line, sizeof(line), "Mandom: effect, %d car copies left behind, most drawn at once %d, own camera %d frames, the game's word of it off by up to %.2f m, %.3f rad, %.1f deg, near plane %.3f to %.3f m",
              g_told.carsLeft, g_told.carsDrawn, g_told.frames, g_told.apart, g_told.turned, g_told.fov, g_told.nearLeast, g_told.nearMost);
     logLine(line);
     g_told = {};
 }
 void seeFrom(const Vector3& pos, const Vector3& rot, float fov) { g_lens = Lens{pos, rot, fov}; }
 Kind kind() { return g_set.kind; }
+const Settings& settings() { return g_set; }
+void wearing(bool on) { g_wearing = on; }
+void watch(const mandom::Look& look) { g_look = look; }
+bool drawn() { return g_drawnAt && GetTickCount64() - g_drawnAt < 300; }
+
+// The dial stands behind the player, but stays whole on the screen.
+static void placeDial(Scene& scene, double dt) {
+    if (!g_look.on) return void(g_dial.set = false);
+    const float* hips = scene.bodies[0].caps[0].a;
+    float x = 0, y = 0.46f;
+    if (hips[2] > 0.3f) x = std::clamp(hips[0] * scene.focal / hips[2], -0.42f, 0.42f), y = std::clamp(0.5f - (hips[1] + 0.35f) * scene.focal / hips[2], 0.43f, 0.54f);
+    const float k = g_dial.set ? 1 - std::exp(-static_cast<float>(dt) * 9) : 1;
+    g_dial.x += (x - g_dial.x) * k, g_dial.y += (y - g_dial.y) * k, g_dial.set = true;
+    scene.turn[1] = g_look.since, scene.turn[2] = g_look.hand, scene.turn[3] = g_look.flash;
+    scene.dial[0] = g_dial.x, scene.dial[1] = g_dial.y, scene.dial[2] = 0.345f * g_look.grown, scene.dial[3] = g_set.dial ? g_look.solid : 0;
+    // Going back it leans over, as on the page.
+    scene.stage[0] = g_look.back, scene.stage[1] = g_look.pull, scene.stage[2] = -0.22f * g_look.back, scene.stage[3] = g_look.back * std::clamp((g_look.hand - 0.9f) * 2, 0.0f, 1.0f);
+    scene.beat[0] = g_look.lines, scene.beat[1] = g_look.tick, scene.beat[2] = g_look.hit, scene.beat[3] = g_look.from;
+}
+
+static void placeStand(Ped player, bool sits, const View& view, const Scene& scene, double dt, stand::Told& told) {
+    static stand::Moves moves;
+    static_assert(sizeof(Capsule) == sizeof(stand::Capsule));
+    stand::Rig rig;
+    rig.caps = reinterpret_cast<const stand::Capsule*>(scene.bodies[0].caps);
+    const Quat q = turnOf({0, 0, ENTITY::GET_ENTITY_ROTATION(player, 2).z}), undo{-q.x, -q.y, -q.z, q.w};
+    const auto see = [&](float x, float y, float z, float* to) {
+        const Quat v = q * Quat{x, y, z, 0} * undo;
+        const auto along = [&](const Vector3& a) { return v.x * a.x + v.y * a.y + v.z * a.z; };
+        to[0] = along(view.right), to[1] = along(view.up), to[2] = along(view.ahead);
+    };
+    see(1, 0, 0, rig.right), see(0, 1, 0, rig.ahead), see(0, 0, 1, rig.up);
+    rig.focal = view.focal, rig.stand = g_set.stand && !sits, rig.wrist = g_set.stand && !sits && !g_wearing;
+    stand::place(rig, g_look, dt, moves, told);
+    stand::letters(g_look, {scene.dial[0], scene.dial[1], scene.dial[2], scene.dial[3], scene.stage[2]}, g_set.words, told);
+}
 
 bool owns(const Entity& e) {
     for (const Copy& c : g_copies) if (c.ped.valid() && c.ped == e) return true;
@@ -953,7 +1404,8 @@ void frame(Ped player, const State* then, const State* car, double dt) {
     const std::vector<Copy*> trail = grow(g_copies, kMostCopies, here, on, dt), cars = grow(g_cars, kMostCars, car ? car->pos : here, on, dt);
     for (const Copy& c : g_copies) if (c.age >= 0) poses::hold(c.ped, c.then.pose, 1);
     static Scene scene;
-    scene = {};
+    static stand::Told told;
+    scene = {}, told = {};
     if (g_world > 0 || !trail.empty() || !cars.empty()) {
         const View view = viewNow();
         rgb(g_set.world, scene.world);
@@ -963,7 +1415,8 @@ void frame(Ped player, const State* then, const State* car, double dt) {
         const float nearest = vh::invoke<float>(0x5C1AA3DF0CD60C71ull);  // GET_FINAL_RENDERED_CAM_NEAR_CLIP
         g_told.nearLeast = std::min(g_told.nearLeast, nearest), g_told.nearMost = std::max(g_told.nearMost, nearest);
         scene.nearest = nearest > 0.005f && nearest < 2 ? nearest : kNear;
-        bones(player, view, scene.bodies[0]);
+        bones(player, view, scene.bodies[0], then && !then->vehicle.valid() ? then : nullptr);
+        if (g_set.mandom) scene.turn[0] = 1, scene.dial[1] = 0.46f, placeDial(scene, dt), placeStand(player, seat.valid(), view, scene, dt, told);
         int n = 1;
         for (const Copy* c : trail) {
             Body& b = scene.bodies[n++];
@@ -988,7 +1441,7 @@ void frame(Ped player, const State* then, const State* car, double dt) {
     g_lens.reset();
     g_want = scene.count > 0;
     std::lock_guard<std::mutex> lock(g_sceneLock);
-    g_scene = scene;
+    g_scene = scene, g_stand = told;
 }
 
 void makeCopies() { keepCopies(); }

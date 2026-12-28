@@ -268,6 +268,28 @@ int main() {
     const float ahead[3] = {0, 1, 0}, nowhere[3] = {0, 0, 0};
     check("a sound from nowhere has no direction", isDirection(ahead) && !isDirection(nowhere) && !isDirection(endless));
 
+    const Vector3 watch{0, 0, 1};
+    check("a bullet passes the watch, stops short of it, or goes nowhere", near(besides(watch, {-5, 0.05f, 1}, {5, 0.05f, 1}), 0.05) && near(besides(watch, {-5, 0, 1}, {-2, 0, 1}), 2) && near(besides(watch, {3, 0, 1}, {3, 0, 1}), 3));
+
+    {   // a bottle: made in the hand at 1, put down at 2, lies still
+        Timeline line;
+        const Entity ped{7, 1}, bottle{9, 1};
+        State s;
+        s.isObject = s.item = true;
+        s.t = 1, s.born = true, s.held.on = ped, s.pos = {0, 0, 1};
+        line.add(bottle, s);
+        s.t = 1.5, s.born = false;
+        line.add(bottle, s);
+        check("a bottle: not there before it was made", !line.at(bottle, 0.5));
+        check("in his hand", line.at(bottle, 1.4)->held.on == ped);
+        s.t = 2, s.held = {};
+        line.add(bottle, s);
+        check("the same place, but out of the hand: not at rest", !atRest(line.tracks().at(bottle)));
+        check("held until it is put down", line.at(bottle, 1.9)->held.on == ped && !line.at(bottle, 2)->held.on.valid());
+        s.t = 2.5;
+        line.add(bottle, s);
+        check("then it lies still", atRest(line.tracks().at(bottle)));
+    }
     printf("%d failed\n", failed);
     return failed != 0;
 }
