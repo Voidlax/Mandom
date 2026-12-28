@@ -97,7 +97,6 @@ They're in `plugins\Mandom.ini`, which shows up after the first start. You can e
 
 - Fps drops during the rewind, more if you were driving fast.
 - With other animation mods like Kerosene people slide around instead of moving properly (`vise.log` says `Bones OFF`). VI-Emotes is fine.
-- I haven't tried loading a save with the watch still on after removing the mod, so take it off and save first.
 - Page Down also does things in some menus, change `key` if it bothers you.
 - It can still crash sometimes. I fixed one crash that came from Tenet-VI, there might be more.
 
@@ -105,7 +104,7 @@ If it crashes open an issue with your `vise.log`. Copy it before you start the g
 
 ## Remove
 
-Close the game and delete `plugins\Mandom.asi`, `plugins\Mandom.ini`, `plugins\Mandom-watch.txt`, `mods\stream\mandom` and `mods\textures\mandom`. Take the watch off and save before you do.
+Close the game and delete `plugins\Mandom.asi`, `plugins\Mandom.ini`, `plugins\Mandom-watch.txt`, `mods\stream\mandom` and `mods\textures\mandom`. Doesn't matter if the watch is on, your save loads normally and the watch is just gone.
 
 ## Build it
 
